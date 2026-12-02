@@ -1,0 +1,655 @@
+"""Acceptance tests for the adoption boundary and truthful Run records.
+
+Every test drives the real hook entry points as subprocesses, the way the
+installed launcher does, with payloads shaped like the ones the runtime
+sends. Nothing about correlation or finalization is mocked.
+
+Two kinds of test live here:
+
+- A *defect* test asserts the correct behavior for a defect that existed at
+  0.3.0. It failed there for the reason named in its docstring.
+- A *control* test protects behavior that already worked and must keep
+  working.
+"""
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import stat
+import subprocess
+import sys
+import textwrap
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[2]
+PY = sys.executable
+
+
+# --- Helpers ---------------------------------------------------------------
+
+
+def run_hook(name: str, payload: dict, *, cwd: Path, home: Path, env: dict | None = None):
+    """Invoke one hook exactly as the launcher does. Returns (exit, stdout-json, stderr)."""
+    full_env = {**os.environ, "HOME": str(home), "PYTHONPATH": str(ROOT)}
+    for key in ("METAENSEMBLE_STATE_DIR", "CLAUDE_PROJECT_DIR"):
+        full_env.pop(key, None)
+    full_env.update(env or {})
+    payload = {"cwd": str(cwd), **payload}
+    cp = subprocess.run(
+        [PY, "-m", "metaensemble.cli", "hook", name],
+        input=json.dumps(payload), capture_output=True, text=True,
+        cwd=str(cwd), env=full_env, timeout=180,
+    )
+    try:
+        out = json.loads(cp.stdout) if cp.stdout.strip() else {}
+    except json.JSONDecodeError:
+        out = {"_raw": cp.stdout}
+    return cp.returncode, out, cp.stderr
+
+
+def adopted_project(base: Path, name: str = "proj") -> Path:
+    """A project that has adopted the framework: state folders plus the adoption record."""
+    project = base / name
+    meta = project / ".metaensemble"
+    for sub in ("state", "manifests", "hooks"):
+        (meta / sub).mkdir(parents=True, exist_ok=True)
+    (meta / "adoption.json").write_text(json.dumps({
+        "schema": 1,
+        "adopted_at": "2026-12-02T00:00:00+00:00",
+        "framework_version": "0.4.0",
+        "adoption_id": f"adopt-{name}",
+    }))
+    return project
+
+
+def runs(project: Path) -> list[dict]:
+    db = project / ".metaensemble" / "state" / "department.db"
+    if not db.exists():
+        return []
+    con = sqlite3.connect(db)
+    con.row_factory = sqlite3.Row
+    try:
+        rows = [dict(r) for r in con.execute(
+            "SELECT r.*, e.role_id AS role_id, e.alias AS alias FROM runs r "
+            "JOIN executors e ON e.executor_id = r.executor_id ORDER BY r.started_ts, r.run_id"
+        )]
+    except sqlite3.Error:
+        rows = []
+    con.close()
+    return rows
+
+
+def pending(project: Path) -> list[Path]:
+    return sorted((project / ".metaensemble" / "state" / "pending").glob("*.json"))
+
+
+def report_text(project: Path, row: dict) -> str:
+    """The recorded output of a Run, wherever the Run points at it."""
+    path = row.get("deliverable_path")
+    if path:
+        p = Path(path)
+        p = p if p.is_absolute() else project / p
+        if p.exists():
+            return p.read_text()
+    ref = row.get("deliverable_ref_json")
+    if ref:
+        return str(json.loads(ref).get("value") or "")
+    return ""
+
+
+def pre(project_cwd: Path, home: Path, *, session: str, tool_use_id: str, role: str = "backend",
+        prompt: str = "Do the work.", tool: str = "Agent", env: dict | None = None):
+    return run_hook("pre_task.py", {
+        "hook_event_name": "PreToolUse", "tool_name": tool, "session_id": session,
+        "tool_use_id": tool_use_id,
+        "tool_input": {"subagent_type": role, "prompt": prompt, "description": "work"},
+    }, cwd=project_cwd, home=home, env=env)
+
+
+def post(project_cwd: Path, home: Path, *, session: str, tool_use_id: str, response,
+         role: str = "backend", prompt: str = "Do the work.", tool: str = "Agent", env: dict | None = None):
+    return run_hook("post_task.py", {
+        "hook_event_name": "PostToolUse", "tool_name": tool, "session_id": session,
+        "tool_use_id": tool_use_id,
+        "tool_input": {"subagent_type": role, "prompt": prompt, "description": "work"},
+        "tool_response": response,
+    }, cwd=project_cwd, home=home, env=env)
+
+
+def completed(agent_id: str, text: str, **extra) -> dict:
+    """A foreground Agent result, as observed on Claude Code 2.1.334."""
+    return {
+        "status": "completed", "agentId": agent_id, "agentType": "backend",
+        "content": [{"type": "text", "text": text}],
+        "resolvedModel": "claude-haiku-5-5",
+        "totalTokens": 4321, "totalToolUseCount": 2, "totalDurationMs": 1500,
+        "usage": {"input_tokens": 12, "output_tokens": 345,
+                  "cache_read_input_tokens": 3000, "cache_creation_input_tokens": 964},
+        **extra,
+    }
+
+
+def launched(agent_id: str) -> dict:
+    """A background launch result, as observed on Claude Code 2.1.334."""
+    return {"status": "async_launched", "agentId": agent_id, "isAsync": True,
+            "description": "work", "prompt": "Do the work.", "outputFile": "/dev/null",
+            "resolvedModel": "claude-haiku-5-5"}
+
+
+def subagent_stop(cwd: Path, home: Path, *, session: str, agent_id: str, last: str | None,
+                  transcript: Path | None = None, stop_hook_active: bool = False,
+                  background_tasks: list | None = None, env: dict | None = None):
+    payload = {"hook_event_name": "SubagentStop", "session_id": session, "agent_id": agent_id,
+               "agent_type": "backend", "stop_hook_active": stop_hook_active,
+               "last_assistant_message": last}
+    if transcript is not None:
+        payload["agent_transcript_path"] = str(transcript)
+    if background_tasks is not None:
+        payload["background_tasks"] = background_tasks
+        payload["session_crons"] = []
+    return run_hook("subagent_stop.py", payload, cwd=cwd, home=home, env=env)
+
+
+def stop(cwd: Path, home: Path, *, session: str, background_tasks: list | None, env: dict | None = None):
+    payload = {"hook_event_name": "Stop", "session_id": session, "stop_hook_active": False,
+               "last_assistant_message": "ok"}
+    if background_tasks is not None:
+        payload["background_tasks"] = background_tasks
+        payload["session_crons"] = []
+    return run_hook("session_summary.py", payload, cwd=cwd, home=home, env=env)
+
+
+def running(agent_id: str) -> dict:
+    return {"id": agent_id, "type": "subagent", "status": "running",
+            "description": "work", "agent_type": "backend"}
+
+
+def write_event(cwd: Path, home: Path, *, session: str, path: Path, agent_id: str | None,
+                event: str = "PostToolUse", transcript: Path | None = None):
+    payload = {"hook_event_name": event, "tool_name": "Write", "session_id": session,
+               "tool_input": {"file_path": str(path), "content": "x"},
+               "tool_response": {"type": "create", "filePath": str(path)}}
+    if agent_id:
+        payload["agent_id"] = agent_id
+        payload["agent_type"] = "backend"
+    if transcript is not None:
+        payload["transcript_path"] = str(transcript)
+    return run_hook("file_event.py", payload, cwd=cwd, home=home)
+
+
+def defect(reason: str):
+    """Marks a test for a defect that existed at 0.3.0. Removed as each fix lands."""
+    return pytest.mark.xfail(strict=True, reason=f"defect at 0.3.0: {reason}")
+
+
+# --- Part a: where the framework writes ------------------------------------
+
+
+@defect("a state folder is created in the subfolder")
+def test_session_in_subfolder_uses_the_adopted_project(tmp_path, isolated_home):
+    """Defect: a session whose working directory was a subfolder got its own state folder there."""
+    project = adopted_project(tmp_path)
+    sub = project / "app"
+    sub.mkdir()
+    env = {"CLAUDE_PROJECT_DIR": str(project)}
+    run_hook("session_start.py", {"hook_event_name": "SessionStart", "session_id": "s1", "source": "startup"},
+             cwd=sub, home=isolated_home, env=env)
+    pre(sub, isolated_home, session="s1", tool_use_id="t1", env=env)
+    post(sub, isolated_home, session="s1", tool_use_id="t1", response=completed("a1", "Done."), env=env)
+
+    assert not (sub / ".metaensemble").exists(), "a state folder was created in the subfolder"
+    assert len(runs(project)) == 1, "the Run was not recorded in the adopted project"
+
+
+@defect("project state is created in a folder that never adopted")
+def test_no_project_state_without_adoption(tmp_path, isolated_home):
+    """Defect: every hook created project state in whatever folder the session was in."""
+    folder = tmp_path / "never-adopted"
+    (folder / "reports").mkdir(parents=True)
+    env = {"CLAUDE_PROJECT_DIR": str(folder)}
+    report = folder / "reports" / "note.md"
+    report.write_text("# note\n")
+    results = [
+        run_hook("session_start.py", {"hook_event_name": "SessionStart", "session_id": "s1", "source": "startup"},
+                 cwd=folder, home=isolated_home, env=env),
+        pre(folder, isolated_home, session="s1", tool_use_id="t1", env=env),
+        post(folder, isolated_home, session="s1", tool_use_id="t1", response=completed("a1", "Done."), env=env),
+        write_event(folder, isolated_home, session="s1", path=report, agent_id=None),
+        run_hook("deliverable_sync.py", {"hook_event_name": "PostToolUse", "tool_name": "Write", "session_id": "s1",
+                                         "tool_input": {"file_path": str(report)}},
+                 cwd=folder, home=isolated_home, env=env),
+        subagent_stop(folder, isolated_home, session="s1", agent_id="a1", last="Done.", env=env),
+        stop(folder, isolated_home, session="s1", background_tasks=[], env=env),
+    ]
+    assert all(rc == 0 for rc, _out, _err in results), [r[0] for r in results]
+    assert not (folder / ".metaensemble").exists(), "project state was created in a folder that never adopted"
+
+
+@defect("the project is taken from the moved working directory")
+def test_cwd_moved_out_falls_back_to_session_project(tmp_path, isolated_home):
+    """Defect: after `cd` to a folder outside the project, the dispatch was recorded there."""
+    project = adopted_project(tmp_path)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    env = {"CLAUDE_PROJECT_DIR": str(project)}
+    pre(elsewhere, isolated_home, session="s1", tool_use_id="t1", env=env)
+    post(elsewhere, isolated_home, session="s1", tool_use_id="t1", response=completed("a1", "Done."), env=env)
+
+    assert not (elsewhere / ".metaensemble").exists()
+    assert len(runs(project)) == 1
+
+
+@defect("a stray state folder is treated as a project")
+def test_state_folder_alone_is_not_adoption(tmp_path, isolated_home):
+    """Defect: any folder holding `.metaensemble/state` was treated as a project."""
+    project = adopted_project(tmp_path)
+    stray = project / "app"
+    (stray / ".metaensemble" / "state").mkdir(parents=True)      # a stray folder, no adoption record
+    src = stray / "src"
+    src.mkdir()
+    env = {"CLAUDE_PROJECT_DIR": str(project)}
+    pre(src, isolated_home, session="s1", tool_use_id="t1", env=env)
+    post(src, isolated_home, session="s1", tool_use_id="t1", response=completed("a1", "Done."), env=env)
+
+    assert len(runs(project)) == 1, "the Run did not land in the adopted project"
+    assert not (stray / ".metaensemble" / "state" / "department.db").exists(), "the stray folder was used"
+    assert not (src / ".metaensemble").exists()
+
+    lone = tmp_path / "lone-stray"
+    (lone / ".metaensemble" / "state").mkdir(parents=True)
+    pre(lone, isolated_home, session="s2", tool_use_id="t2", env={"CLAUDE_PROJECT_DIR": str(lone)})
+    assert not (lone / ".metaensemble" / "state" / "department.db").exists()
+
+
+@defect("the launcher imports from the session's folder")
+def test_launcher_ignores_package_in_cwd(tmp_path):
+    """Defect: the launcher imported `metaensemble` from the session's folder, not the install."""
+    from metaensemble.lib.installer import _runner_text
+
+    decoy = tmp_path / "decoy"
+    (decoy / "metaensemble").mkdir(parents=True)
+    (decoy / "metaensemble" / "__init__.py").write_text("")
+    (decoy / "metaensemble" / "cli.py").write_text("print('DECOY-PACKAGE')\n")
+    launcher = tmp_path / "me-run"
+    launcher.write_text(_runner_text(PY))
+    launcher.chmod(launcher.stat().st_mode | stat.S_IXUSR)
+
+    env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+    cp = subprocess.run([str(launcher), "--version"], capture_output=True, text=True, cwd=str(decoy), env=env, timeout=60)
+    assert "DECOY-PACKAGE" not in cp.stdout, "the launcher ran the package found in the current folder"
+    assert "metaensemble" in cp.stdout.lower()
+
+
+def _transcript_with(tmp_path: Path, records: list[dict]) -> Path:
+    path = tmp_path / "session.jsonl"
+    path.write_text("\n".join(json.dumps(r) for r in records) + "\n")
+    return path
+
+
+# The detector's two patterns, assembled here so that this file's own text never contains them.
+_SHORT = "<command-name>" + "/dispatch" + "</command-name>"
+_LONG = "ARGUMENTS" + ": x\nWhen the Principal invokes `/" + "dispatch`, follow the Coordinator " + "protocol."
+
+
+@defect("tool output is mistaken for a dispatch command")
+def test_dispatch_detector_ignores_tool_output(tmp_path, isolated_home):
+    """Defect: tool output containing the detector's phrases blocked every file edit in the session."""
+    project = adopted_project(tmp_path)
+    target = project / "notes.txt"
+    tool_result = {"type": "user", "message": {"role": "user", "content": [
+        {"type": "tool_result", "tool_use_id": "toolu_x", "content": f"source code: {_SHORT}\n{_LONG}"}]}}
+    transcript = _transcript_with(tmp_path, [tool_result])
+    rc, out, _ = write_event(project, isolated_home, session="s1", path=target, agent_id=None,
+                             event="PreToolUse", transcript=transcript)
+    assert rc == 0 and out.get("continue") is not False, "a tool result was mistaken for a dispatch command"
+
+
+def test_dispatch_detector_still_sees_a_typed_command(tmp_path, isolated_home):
+    """Control: while a typed dispatch command is being handled, a direct edit is still refused."""
+    project = adopted_project(tmp_path)
+    target = project / "notes.txt"
+    typed = {"type": "user", "message": {"role": "user", "content": f"{_SHORT}\n<command-args>do it</command-args>"}}
+    transcript = _transcript_with(tmp_path, [typed])
+    rc, out, _ = write_event(project, isolated_home, session="s1", path=target, agent_id=None,
+                             event="PreToolUse", transcript=transcript)
+    assert rc == 2 and out.get("continue") is False
+
+
+# --- Part b: what a Run record says ----------------------------------------
+
+
+@defect("a foreground Run is never written on today's runtime")
+def test_foreground_result_with_agent_id_is_recorded(tmp_path, isolated_home):
+    """Defect: on today's runtime a foreground result carries an agentId and its stop comes
+    first, so the Run was never written."""
+    project = adopted_project(tmp_path)
+    pre(project, isolated_home, session="s1", tool_use_id="t1")
+    subagent_stop(project, isolated_home, session="s1", agent_id="a1", last="Done.", background_tasks=[])
+    post(project, isolated_home, session="s1", tool_use_id="t1", response=completed("a1", "Done."))
+    stop(project, isolated_home, session="s1", background_tasks=[])
+
+    rows = runs(project)
+    assert len(rows) == 1, "the foreground Run was not written"
+    row = rows[0]
+    assert row["outcome"] == "ok"
+    assert row["runtime_outcome"] == "completed"
+    assert row["tokens_out"] == 345 and row["tokens_source"] == "result"
+    assert row["agent_id"] == "a1" and row["end_exact"] == 1
+    assert pending(project) == []
+
+
+@defect("a result is matched to the newest pending Run (A5)")
+def test_two_foreground_results_are_not_swapped(tmp_path, isolated_home):
+    """Defect (A5): a result was matched to the newest pending Run of the session, not to its own."""
+    project = adopted_project(tmp_path)
+    pre(project, isolated_home, session="s1", tool_use_id="t-back", role="backend", tool="Task")
+    pre(project, isolated_home, session="s1", tool_use_id="t-front", role="frontend", tool="Task")
+    post(project, isolated_home, session="s1", tool_use_id="t-back", role="backend", tool="Task",
+         response={"content": [{"type": "text", "text": "Error: build failed with exit code 2."}]})
+    post(project, isolated_home, session="s1", tool_use_id="t-front", role="frontend", tool="Task",
+         response={"content": [{"type": "text", "text": "Frontend finished cleanly."}]})
+
+    by_role = {r["role_id"]: r for r in runs(project)}
+    assert set(by_role) == {"backend", "frontend"}
+    assert by_role["backend"]["outcome"] == "failed"
+    assert by_role["frontend"]["outcome"] == "ok"
+    assert "Frontend" in report_text(project, by_role["frontend"])
+
+
+def _backdate(project: Path, hours: float) -> None:
+    for path in pending(project):
+        data = json.loads(path.read_text())
+        data["started_ts"] = (datetime.now(timezone.utc) - timedelta(hours=hours)).isoformat()
+        path.write_text(json.dumps(data))
+
+
+@defect("a running Run is swept as interrupted (A6)")
+def test_live_background_run_is_not_swept(tmp_path, isolated_home):
+    """Defect (A6): a background Run older than an hour was recorded as interrupted while still running."""
+    project = adopted_project(tmp_path)
+    pre(project, isolated_home, session="s1", tool_use_id="t1")
+    post(project, isolated_home, session="s1", tool_use_id="t1", response=launched("a1"))
+    _backdate(project, hours=2)
+
+    run_hook("session_start.py", {"hook_event_name": "SessionStart", "session_id": "another", "source": "startup"},
+             cwd=project, home=isolated_home)
+    assert runs(project) == [], "a running Run was swept at another session's start"
+    stop(project, isolated_home, session="s1", background_tasks=[running("a1")])
+    assert runs(project) == [], "a Run the runtime lists as running was written"
+
+    subagent_stop(project, isolated_home, session="s1", agent_id="a1", last="Finished the job.",
+                  background_tasks=[running("a1")])
+    stop(project, isolated_home, session="s1", background_tasks=[])
+    rows = runs(project)
+    assert len(rows) == 1 and rows[0]["outcome"] == "ok"
+    assert "Finished the job." in report_text(project, rows[0])
+
+
+@defect("a Run is written at its first stop attempt")
+def test_blocked_stop_is_recorded_once_with_the_final_report(tmp_path, isolated_home):
+    """Defect: a Run was written at its first stop attempt, so a blocked stop left a premature record."""
+    project = adopted_project(tmp_path)
+    pre(project, isolated_home, session="s1", tool_use_id="t1")
+    post(project, isolated_home, session="s1", tool_use_id="t1", response=launched("a1"))
+    subagent_stop(project, isolated_home, session="s1", agent_id="a1", last="First attempt.",
+                  background_tasks=[running("a1")])
+    stop(project, isolated_home, session="s1", background_tasks=[running("a1")])
+    assert runs(project) == [], "the Run was written while the runtime still listed it as running"
+
+    subagent_stop(project, isolated_home, session="s1", agent_id="a1", last="Final report after the check.",
+                  stop_hook_active=True, background_tasks=[running("a1")])
+    stop(project, isolated_home, session="s1", background_tasks=[])
+    stop(project, isolated_home, session="s1", background_tasks=[])        # a repeated event changes nothing
+    rows = runs(project)
+    assert len(rows) == 1
+    assert "Final report" in report_text(project, rows[0])
+
+
+@defect("an unobserved end has no honest record")
+def test_unobserved_end_is_unknown_not_interrupted(tmp_path, isolated_home):
+    """Defect: a Run whose end nobody saw was recorded as interrupted, with an invented duration."""
+    project = adopted_project(tmp_path)
+    pre(project, isolated_home, session="s1", tool_use_id="t1")
+    post(project, isolated_home, session="s1", tool_use_id="t1", response=launched("a1"))
+    stop(project, isolated_home, session="s1", background_tasks=[])     # no longer listed, and no stop was seen
+
+    rows = runs(project)
+    assert len(rows) == 1
+    assert rows[0]["outcome"] == "unknown"
+    assert rows[0]["runtime_outcome"] == "ended_unobserved"
+    assert rows[0]["end_exact"] == 0
+
+
+@defect("a hand-back report is lost")
+def test_handback_report_is_captured(tmp_path, isolated_home):
+    """Defect: a report delivered through the hand-back tool was lost, and the Run recorded no output."""
+    project = adopted_project(tmp_path)
+    pre(project, isolated_home, session="s1", tool_use_id="t1")
+    post(project, isolated_home, session="s1", tool_use_id="t1", response=launched("a1"))
+    run_hook("post_task.py", {"hook_event_name": "PostToolUse", "tool_name": "SubagentHandback",
+                              "session_id": "s1", "agent_id": "a1", "agent_type": "backend",
+                              "tool_use_id": "t-handback",
+                              "tool_input": {"message": "REPORT: migrated the billing table; 14 tests pass."},
+                              "tool_response": {"ok": True}},
+             cwd=project, home=isolated_home)
+    subagent_stop(project, isolated_home, session="s1", agent_id="a1", last="", background_tasks=[running("a1")])
+    stop(project, isolated_home, session="s1", background_tasks=[])
+
+    rows = runs(project)
+    assert len(rows) == 1
+    assert "migrated the billing table" in report_text(project, rows[0])
+    assert rows[0]["outcome"] == "ok" and rows[0]["reported_outcome"] == "ok"
+
+
+def _agent_transcript(tmp_path: Path) -> Path:
+    """One message spread over three records, as the runtime writes it, with one tool call seen twice.
+
+    The records are stamped now, so they fall inside the Run that is in flight."""
+    usage = {"input_tokens": 2, "output_tokens": 40, "cache_read_input_tokens": 500,
+             "cache_creation_input_tokens": 100}
+    tool = {"type": "tool_use", "id": "toolu_1", "name": "Bash", "input": {"command": "ls"}}
+    now = datetime.now(timezone.utc).isoformat()
+    records = [
+        {"type": "assistant", "version": "2.1.334", "timestamp": now,
+         "message": {"id": "msg_1", "role": "assistant", "model": "claude-haiku-5-5", "usage": usage,
+                     "content": [{"type": "thinking", "thinking": "..."}]}},
+        {"type": "assistant", "version": "2.1.334", "timestamp": now,
+         "message": {"id": "msg_1", "role": "assistant", "model": "claude-haiku-5-5", "usage": usage,
+                     "content": [tool]}},
+        {"type": "assistant", "version": "2.1.334", "timestamp": now,
+         "message": {"id": "msg_1", "role": "assistant", "model": "claude-haiku-5-5", "usage": usage,
+                     "content": [tool]}},
+    ]
+    path = tmp_path / "agent-a1.jsonl"
+    path.write_text("\n".join(json.dumps(r) for r in records) + "\n")
+    return path
+
+
+@defect("usage is summed per transcript record")
+def test_usage_counted_once_per_message(tmp_path, isolated_home):
+    """Defect: usage was summed per transcript record, so one message counted two or three times."""
+    project = adopted_project(tmp_path)
+    pre(project, isolated_home, session="s1", tool_use_id="t1")
+    post(project, isolated_home, session="s1", tool_use_id="t1", response=launched("a1"))
+    transcript = _agent_transcript(tmp_path)
+    subagent_stop(project, isolated_home, session="s1", agent_id="a1", last="Done.",
+                  transcript=transcript, background_tasks=[running("a1")])
+    stop(project, isolated_home, session="s1", background_tasks=[])
+
+    rows = runs(project)
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["cache_create_tokens"] == 100, "usage was counted once per record, not once per message"
+    assert row["cache_read_tokens"] == 500
+    assert row["tokens_out"] == 40 and row["tokens_source"] == "transcript"
+    tools = {t["name"]: t["count"] for t in json.loads(row["tool_use_json"])}
+    assert tools == {"Bash": 1}
+    assert row["runtime_version"] == "2.1.334"
+
+
+@defect("main-session writes are attributed to a Run")
+def test_main_session_write_is_not_attributed(tmp_path, isolated_home):
+    """Defect: files the main session wrote while a background Run was in flight were recorded as that Run's."""
+    project = adopted_project(tmp_path)
+    mine = project / "coordinator_notes.py"
+    theirs = project / "work.py"
+    mine.write_text("x = 1\n")
+    theirs.write_text("y = 2\n")
+    pre(project, isolated_home, session="s1", tool_use_id="t1")
+    post(project, isolated_home, session="s1", tool_use_id="t1", response=launched("a1"))
+    write_event(project, isolated_home, session="s1", path=mine, agent_id=None)
+    write_event(project, isolated_home, session="s1", path=theirs, agent_id="a1")
+    subagent_stop(project, isolated_home, session="s1", agent_id="a1", last="Done.", background_tasks=[running("a1")])
+    stop(project, isolated_home, session="s1", background_tasks=[])
+
+    rows = runs(project)
+    assert len(rows) == 1
+    assert json.loads(rows[0]["files_touched_json"]) == ["work.py"]
+
+
+@defect("a claim is the only outcome a Run has")
+def test_reported_success_is_not_verified_success(tmp_path, isolated_home):
+    """Defect: an agent's own claim of success was the only outcome a Run had."""
+    project = adopted_project(tmp_path)
+    pre(project, isolated_home, session="s1", tool_use_id="t1")
+    post(project, isolated_home, session="s1", tool_use_id="t1", response=launched("a1"))
+    subagent_stop(project, isolated_home, session="s1", agent_id="a1", last="All done. Every test passes.",
+                  background_tasks=[running("a1")])
+    stop(project, isolated_home, session="s1", background_tasks=[])
+
+    rows = runs(project)
+    assert len(rows) == 1
+    row = rows[0]
+    assert row.get("verified_state") == "not_run", "a claim with nothing checked must not read as verified"
+    assert row["reported_outcome"] == "ok"
+    assert row["runtime_outcome"] == "completed"
+
+
+def test_subagent_write_outside_the_project_is_blocked(tmp_path, isolated_home):
+    """Control: a subagent may not write outside the project it was dispatched in."""
+    project = adopted_project(tmp_path)
+    outside = tmp_path / "outside.txt"
+    pre(project, isolated_home, session="s1", tool_use_id="t1")
+    post(project, isolated_home, session="s1", tool_use_id="t1", response=launched("a1"))
+    rc, out, _ = write_event(project, isolated_home, session="s1", path=outside, agent_id="a1", event="PreToolUse")
+    assert rc == 2 and out.get("continue") is False
+
+
+@defect("a leftover marker blocks another session")
+def test_stale_marker_does_not_block_another_session(tmp_path, isolated_home):
+    """Defect: a marker left by a dispatch that never finished blocked another session's writes."""
+    project = adopted_project(tmp_path)
+    outside = tmp_path / "outside.txt"
+    pre(project, isolated_home, session="abandoned", tool_use_id="t1")        # never finalized
+    rc, out, _ = write_event(project, isolated_home, session="someone-else", path=outside, agent_id=None,
+                             event="PreToolUse")
+    assert rc == 0 and out.get("continue") is not False, "a main-session write was blocked by a leftover marker"
+
+
+# --- Part c: what the gate checks ------------------------------------------
+
+
+def _project_with_tests(base: Path, test_body: str, name: str = "gated") -> Path:
+    project = adopted_project(base, name)
+    (project / "mod.py").write_text("def f():\n    return 1\n")
+    (project / "test_mod.py").write_text(textwrap.dedent(test_body))
+    return project
+
+
+def _axis(axes, name):
+    return next(a for a in axes if a.name == name)
+
+
+@defect("failures read as passing (A1)")
+def test_correctness_axis_uses_exit_status(tmp_path):
+    """Defect (A1): a suite with failures and no passes, or one that could not be collected, read as passing."""
+    from metaensemble.lib.config import load_quality_config
+    from metaensemble.lib.quality_runners import run_correctness
+
+    config = load_quality_config().correctness
+    all_fail = _project_with_tests(tmp_path, """
+        def test_a():
+            assert False
+        def test_b():
+            assert False
+    """, "allfail")
+    axis = run_correctness([all_fail / "mod.py"], config, all_fail)
+    assert "all tests pass" not in " ".join(axis.findings), "two failing tests and no passes read as passing"
+    assert axis.status == "failed"
+
+    broken = _project_with_tests(tmp_path, """
+        import module_that_does_not_exist
+        def test_a():
+            assert True
+    """, "broken")
+    axis = run_correctness([broken / "mod.py"], config, broken)
+    assert "all tests pass" not in " ".join(axis.findings), "a suite that could not be collected read as passing"
+    assert axis.status == "failed"
+
+    passing = _project_with_tests(tmp_path, """
+        def test_a():
+            assert True
+    """, "passing")
+    axis = run_correctness([passing / "mod.py"], config, passing)
+    assert axis.status == "passed"
+
+
+@defect("skipped checks read as clear (A2)")
+def test_unavailable_axis_is_not_clear():
+    """Defect (A2): when no check could run, the gate said every configured axis was clear."""
+    from metaensemble.lib.config import load_quality_config
+    from metaensemble.lib.quality_gate import build_decision
+    from metaensemble.lib.quality_runners import run_all_axes
+
+    axes = run_all_axes([], load_quality_config(), Path.cwd())      # nothing to check: every axis is skipped
+    decision = build_decision(axes)
+    assert "clear" not in decision.summary.lower(), "no check ran, and the gate still said every axis was clear"
+    assert all(a.status == "not_run" for a in axes)
+    assert decision.verified_state == "not_run"
+
+
+@defect("checks look for files in the hook's folder")
+def test_gate_runs_in_project_root(tmp_path, monkeypatch):
+    """Defect: declared files were looked up from the hook's folder, so nothing was checked and all was 'clear'."""
+    from metaensemble.lib.config import load_quality_config
+    from metaensemble.lib.quality_runners import run_all_axes
+
+    project = adopted_project(tmp_path, "rooted")
+    (project / "bad.py").write_text("import os, sys\nimport subprocess\nsubprocess.call('ls ' + sys.argv[1], shell=True)\n")
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+    from metaensemble.lib.cost_gate import GateState
+
+    axes = run_all_axes([Path("bad.py")], load_quality_config(), project)
+    security = _axis(axes, "security")
+    assert security.state != GateState.AUTO, f"the security check did not see the file: {security.findings}"
+    assert security.status == "failed"
+    missing = run_all_axes([Path("not_there.py")], load_quality_config(), project)
+    assert _axis(missing, "security").status == "not_run"
+
+
+@defect("the gate runs only with a Manifest that declares deliverables")
+def test_every_finished_run_has_a_gate_result(tmp_path, isolated_home):
+    """Defect: the gate ran only for Runs with a Manifest that declared deliverables, which was 4% of them."""
+    project = adopted_project(tmp_path)
+    work = project / "work.py"
+    work.write_text("def g():\n    return 2\n")
+    pre(project, isolated_home, session="s1", tool_use_id="t1")
+    post(project, isolated_home, session="s1", tool_use_id="t1", response=launched("a1"))
+    write_event(project, isolated_home, session="s1", path=work, agent_id="a1")
+    subagent_stop(project, isolated_home, session="s1", agent_id="a1", last="Wrote work.py.",
+                  background_tasks=[running("a1")])
+    stop(project, isolated_home, session="s1", background_tasks=[])
+
+    rows = runs(project)
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["quality_state"] is not None, "the Run has no gate result"
+    names = [a["name"] for a in json.loads(row["quality_findings_json"])["axes"]]
+    assert names[:5] == ["correctness", "security", "maintainability", "complexity", "coverage"]
+    assert row["verified_state"] in {"verified", "failed", "partial"}
