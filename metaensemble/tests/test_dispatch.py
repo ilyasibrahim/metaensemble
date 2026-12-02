@@ -175,8 +175,10 @@ def test_synthesize_consensus_surfaces_dissent():
     d1 = _deliverable("Approve: no security issues.")
     d2 = _deliverable("Reject: SQL injection in line 14.")
     result = synthesize_consensus([d1, d2])
-    assert result.majority_position is not None
-    assert len(result.minority_positions) == 1
+    # One for and one against is a split, not a majority for whoever reported first.
+    assert result.majority_position is None
+    assert len(result.minority_positions) == 2
+    assert "No majority" in result.combined_summary
     assert "SQL injection" in result.combined_summary
     assert "Approve" in result.combined_summary
 

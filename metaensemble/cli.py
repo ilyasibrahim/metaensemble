@@ -371,13 +371,13 @@ def cmd_reconcile(args: argparse.Namespace) -> int:
 
 def cmd_relaunch(args: argparse.Namespace) -> int:
     """Print the relaunch context for an Executor, without dispatching a new Run."""
-    from metaensemble.hooks._common import db_path, migration_sql
+    from metaensemble.hooks._common import db_path, migration_sql, project_root
     from metaensemble.lib.ledger import Ledger
     from metaensemble.lib.relaunch import prepare_relaunch, render_relaunch_context
 
     ledger = Ledger(db_path=db_path())
     ledger.initialize(migration_sql())
-    ctx = prepare_relaunch(ledger, args.alias, full=args.full)
+    ctx = prepare_relaunch(ledger, args.alias, full=args.full, project_root=project_root())
     ledger.close()
     if ctx is None:
         print(f"No Executor with alias `{args.alias}`.", file=sys.stderr)

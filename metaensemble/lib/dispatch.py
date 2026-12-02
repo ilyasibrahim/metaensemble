@@ -289,27 +289,75 @@ def synthesize_fanout(deliverable_texts: list[str]) -> SynthesisResult:
     )
 
 
+_POSITION_LINE = re.compile(
+    r"^\s*(?:[-*#>\s]*)\**(?:verdict|position|recommendation|decision)\**\s*[:\-]\s*\**(.+?)\**\s*$",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+
+def _position_key(deliverable_text: str, summary: str) -> str:
+    """What a reviewer concluded, in a form that can be compared.
+
+    A reviewer who states a verdict on its own line (`Verdict: approve`) is
+    grouped by that verdict. Otherwise the summary itself is the position.
+    Case, punctuation and spacing do not make two positions different.
+    """
+    match = _POSITION_LINE.search(deliverable_text)
+    text = match.group(1) if match else summary
+    return " ".join(re.sub(r"[^a-z0-9\s]", " ", text.lower()).split())
+
+
 def synthesize_consensus(deliverable_texts: list[str]) -> SynthesisResult:
     """Combine N same-Role Deliverables into a majority/dissent report.
 
-    The simple heuristic: when all summaries are non-trivially similar by
-    string-overlap, treat the first as majority and mark none as dissent;
-    when they diverge, present each as a separate position. A real
-    consensus synthesizer would use a model call; this function avoids
-    one to keep the lib free of model dependencies.
+    Reviewers are grouped by the position they reached. The majority is the
+    position held by more reviewers than any other, whatever order they
+    reported in. Every other position is a dissent and is kept with the
+    reviewers who hold it. When no position has more holders than another,
+    there is no majority, and the split reaches the Principal as a split.
+
+    Nothing here calls a model: positions are compared as text, so reviewers
+    who agree in different words count as disagreeing. The Coordinator's own
+    synthesis handles that; this function guarantees that dissent is never
+    dropped and that the majority is not an accident of list order.
     """
     if not deliverable_texts:
         raise ValueError("consensus synthesis requires at least one Deliverable")
     summaries = [_extract_summary(t) for t in deliverable_texts]
 
-    sections = [
-        f"### Reviewer {i + 1}\n\n{s}" for i, s in enumerate(summaries)
-    ]
+    groups: dict[str, list[int]] = {}
+    for index, (text, summary) in enumerate(zip(deliverable_texts, summaries)):
+        groups.setdefault(_position_key(text, summary), []).append(index)
+    ranked = sorted(groups.values(), key=lambda members: (-len(members), members[0]))
+    has_majority = len(ranked) == 1 or len(ranked[0]) > len(ranked[1])
+    majority = ranked[0] if has_majority else []
+    dissent_groups = ranked[1:] if has_majority else ranked
+
+    def names(members: list[int]) -> str:
+        return ", ".join(f"Reviewer {i + 1}" for i in members)
+
+    sections: list[str] = []
+    if has_majority:
+        sections.append(
+            f"### Majority ({len(majority)} of {len(deliverable_texts)}: {names(majority)})\n\n"
+            f"{summaries[majority[0]]}"
+        )
+    else:
+        sections.append(
+            f"### No majority\n\nThe {len(deliverable_texts)} reviewers reached "
+            f"{len(ranked)} positions and none is held by more reviewers than another."
+        )
+    for members in dissent_groups:
+        label = "Dissent" if has_majority else "Position"
+        sections.append(
+            f"### {label} ({len(members)} of {len(deliverable_texts)}: {names(members)})\n\n"
+            f"{summaries[members[0]]}"
+        )
     body = "\n\n".join(sections)
     return SynthesisResult(
         pattern="consensus",
-        majority_position=summaries[0],
-        minority_positions=summaries[1:],
+        majority_position=summaries[majority[0]] if has_majority else None,
+        minority_positions=[summaries[members[0]] for members in dissent_groups],
         combined_summary=(
             f"## Consensus synthesis ({len(deliverable_texts)} reviewers)\n\n"
             f"The Principal should read all positions before deciding; dissent is "

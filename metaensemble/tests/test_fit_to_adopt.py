@@ -626,3 +626,95 @@ def test_every_finished_run_has_a_gate_result(tmp_path, isolated_home):
     names = [a["name"] for a in json.loads(row["quality_findings_json"])["axes"]]
     assert names[:5] == ["correctness", "security", "maintainability", "complexity", "coverage"]
     assert row["verified_state"] in {"verified", "failed", "partial"}
+
+
+# --- Continuity: an Executor carries its history ---------------------------
+
+
+def _subagent_start(cwd: Path, home: Path, *, session: str, agent_id: str, role: str = "backend"):
+    return run_hook("subagent_start.py", {
+        "hook_event_name": "SubagentStart", "session_id": session,
+        "agent_id": agent_id, "agent_type": role,
+    }, cwd=cwd, home=home)
+
+
+def test_standing_executor_gets_its_history(tmp_path, isolated_home):
+    """Defect (A3): nothing carried an Executor's history into its next dispatch."""
+    project = adopted_project(tmp_path)
+    pre(project, isolated_home, session="s1", tool_use_id="t1")
+    post(project, isolated_home, session="s1", tool_use_id="t1",
+         response=completed("a1", "Chose ISO-8601 timestamps for the public API. Done."))
+    first = runs(project)[0]
+
+    # The same Role is dispatched again, in a later session: the standing Executor is reused.
+    pre(project, isolated_home, session="s2", tool_use_id="t2")
+    _rc, out, _ = _subagent_start(project, isolated_home, session="s2", agent_id="a2")
+    context = (out.get("hookSpecificOutput") or {}).get("additionalContext") or ""
+    assert "Your history on this project" in context, "the Executor was handed no history"
+    assert first["alias"] in context
+    assert first["deliverable_path"] in context, "the history does not point at the saved report"
+    assert "ok (reported)" in context, "a reported success must not read as verified"
+    assert "ISO-8601" not in context, "the history carries pointers, not report contents"
+    assert "ISO-8601" in (project / first["deliverable_path"]).read_text()
+
+    # A Role dispatched for the first time has no history to carry.
+    pre(project, isolated_home, session="s3", tool_use_id="t3", role="frontend")
+    _rc, out, _ = _subagent_start(project, isolated_home, session="s3", agent_id="a3", role="frontend")
+    assert "hookSpecificOutput" not in out
+
+
+def test_relaunch_renders_recorded_history(tmp_path, isolated_home):
+    """Defect (A3): relaunch showed an Executor's identity and last-run statistics, and nothing it had done."""
+    project = adopted_project(tmp_path)
+    pre(project, isolated_home, session="s1", tool_use_id="t1")
+    post(project, isolated_home, session="s1", tool_use_id="t1",
+         response=completed("a1", "## Summary\nChose ISO-8601 timestamps for the public API.\n"))
+    pre(project, isolated_home, session="s2", tool_use_id="t2")
+    post(project, isolated_home, session="s2", tool_use_id="t2",
+         response=completed("a2", "## Summary\nMoved the retry policy into one module.\n"))
+    alias = runs(project)[0]["alias"]
+
+    env = {**os.environ, "HOME": str(isolated_home), "PYTHONPATH": str(ROOT)}
+    env.pop("METAENSEMBLE_STATE_DIR", None)
+
+    def relaunch(*flags: str) -> str:
+        cp = subprocess.run([PY, "-m", "metaensemble.cli", "relaunch", alias, *flags],
+                            capture_output=True, text=True, cwd=str(project), env=env, timeout=120)
+        assert cp.returncode == 0, cp.stderr
+        return cp.stdout
+
+    cheap = relaunch()
+    assert "History (2 Run(s)" in cheap, "relaunch shows no history"
+    assert "retry policy" in cheap, "relaunch does not summarize the most recent report"
+    assert "ISO-8601" not in cheap           # the cheap form points at older reports, it does not load them
+    assert cheap.count("report: ") >= 2
+
+    full = relaunch("--full")
+    assert "ISO-8601" in full and "retry policy" in full
+
+
+def test_consensus_majority_is_the_largest_group():
+    """Defect (A8): the first reviewer's position was taken as the majority."""
+    from metaensemble.lib.dispatch import synthesize_consensus
+
+    approve = "## Summary\nVerdict: approve\nNo issues found.\n"
+    reject = "## Summary\nVerdict: reject\nSQL injection on line 14.\n"
+    result = synthesize_consensus([approve, reject, reject])
+    assert result.majority_position is not None
+    assert "reject" in result.majority_position.lower(), "the first reviewer was taken as the majority"
+    assert len(result.minority_positions) == 1 and "approve" in result.minority_positions[0].lower()
+    assert "Majority (2 of 3: Reviewer 2, Reviewer 3)" in result.combined_summary
+    assert "Dissent (1 of 3: Reviewer 1)" in result.combined_summary
+
+    split = synthesize_consensus([approve, reject])
+    assert split.majority_position is None and len(split.minority_positions) == 2
+
+
+def test_ledger_writes_no_mirror(tmp_path, isolated_home):
+    """The second copy of every Run (`runs.jsonl`) is no longer written."""
+    project = adopted_project(tmp_path)
+    pre(project, isolated_home, session="s1", tool_use_id="t1")
+    post(project, isolated_home, session="s1", tool_use_id="t1", response=completed("a1", "Done."))
+    assert len(runs(project)) == 1
+    assert not (project / ".metaensemble" / "state" / "runs.jsonl").exists()
+

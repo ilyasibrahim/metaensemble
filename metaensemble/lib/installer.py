@@ -3551,6 +3551,7 @@ def _metaensemble_hook_entries(home: Path | None = None) -> dict[str, list[dict[
     session_summary_cmd = _hook_command("session_summary.py", home=home)
     subagent_stop_cmd = _hook_command("subagent_stop.py", home=home)
     session_end_cmd = _hook_command("session_end.py", home=home)
+    subagent_start_cmd = _hook_command("subagent_start.py", home=home)
     return {
         "SessionStart": [{
             "matcher": "*",
@@ -3585,6 +3586,12 @@ def _metaensemble_hook_entries(home: Path | None = None) -> dict[str, list[dict[
         "Stop": [{
             "matcher": "*",
             "hooks": [{"type": "command", "command": session_summary_cmd}],
+        }],
+        # SubagentStart hands a standing Executor its history, through the
+        # runtime's own channel for adding context to a subagent.
+        "SubagentStart": [{
+            "matcher": "*",
+            "hooks": [{"type": "command", "command": subagent_start_cmd}],
         }],
         # SubagentStop stores a stop attempt on a background Run's pending
         # record. The Run is written at Stop or SessionEnd, once the runtime
