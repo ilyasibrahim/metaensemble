@@ -14,6 +14,7 @@ which goes through SQLite's own backup interface.
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from contextlib import contextmanager
 from dataclasses import dataclass, fields
@@ -302,6 +303,58 @@ def canonical_migration_sql() -> str:
     """The base schema script. Idempotent to apply."""
     here = Path(__file__).resolve().parent.parent
     return (here / "state" / "migrations" / "001_init.sql").read_text()
+
+
+_FIELD_NAMES: dict[type, frozenset[str]] = {}
+
+
+def _decode(cls, row: sqlite3.Row):
+    """Build a record from a row, reading only the columns this release knows.
+
+    A later release may add columns. A Ledger it has written must stay
+    readable here, so an unknown column is skipped and not an error.
+    """
+    names = _FIELD_NAMES.get(cls)
+    if names is None:
+        names = _FIELD_NAMES[cls] = frozenset(f.name for f in fields(cls))
+    return cls(**{key: row[key] for key in row.keys() if key in names})
+
+
+_REQUIRED_TABLES = ("roles", "executors", "tasks", "runs")
+_CREATE_INDEX = re.compile(r"CREATE\s+INDEX\s+IF\s+NOT\s+EXISTS\s+(\w+)", re.IGNORECASE)
+
+
+def schema_gaps(conn: sqlite3.Connection) -> list[str]:
+    """What `Ledger.initialize` would still change in this database.
+
+    Reads only. An empty list means the tables are up to date and opening the
+    Ledger changes nothing in them.
+    """
+    gaps: list[str] = []
+    master = {
+        (row[0], row[1]): (row[2] or "")
+        for row in conn.execute("SELECT type, name, sql FROM sqlite_master").fetchall()
+    }
+    tables = {name for kind, name in master if kind == "table"}
+    indexes = {name for kind, name in master if kind == "index"}
+    for table in _REQUIRED_TABLES:
+        if table not in tables:
+            gaps.append(f"table `{table}` is missing")
+    if "runs" in tables:
+        ddl = master[("table", "runs")]
+        absent = [o for o in sorted(ALLOWED_RUN_OUTCOMES) if f"'{o}'" not in ddl]
+        if absent:
+            gaps.append("`runs.outcome` does not admit " + ", ".join(f"`{o}`" for o in absent))
+    for table, column, _column_type in Ledger._BACKFILL_COLUMNS:
+        if table not in tables:
+            continue
+        existing = {row[1] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+        if column not in existing:
+            gaps.append(f"column `{table}.{column}` is missing")
+    for index in _CREATE_INDEX.findall(canonical_migration_sql()):
+        if index not in indexes:
+            gaps.append(f"index `{index}` is missing")
+    return gaps
 
 
 # --- Ledger -------------------------------------------------------------
@@ -642,7 +695,7 @@ class Ledger:
                 "SELECT * FROM runs ORDER BY ended_ts DESC LIMIT ?",
                 (limit,),
             ).fetchall()
-        return [Run(**dict(row)) for row in rows]
+        return [_decode(Run, row) for row in rows]
 
     def get_runs_by_executor(self, executor_id: str, limit: int = 50) -> list[Run]:
         """O(log N + K) using idx_runs_executor."""
@@ -651,7 +704,7 @@ class Ledger:
             "ORDER BY ended_ts DESC LIMIT ?",
             (executor_id, limit),
         ).fetchall()
-        return [Run(**dict(row)) for row in rows]
+        return [_decode(Run, row) for row in rows]
 
     def count_runs_by_executor(self, executor_id: str) -> int:
         """O(log N) using idx_runs_executor."""
@@ -668,7 +721,7 @@ class Ledger:
             "ORDER BY ended_ts DESC LIMIT ?",
             (task_id, limit),
         ).fetchall()
-        return [Run(**dict(row)) for row in rows]
+        return [_decode(Run, row) for row in rows]
 
     def get_window_burn(self, window_id: str) -> WindowSummary:
         """O(K) using idx_runs_window. K = runs in window."""
@@ -737,7 +790,7 @@ class Ledger:
             "SELECT * FROM executors WHERE alias = ?",
             (alias,),
         ).fetchone()
-        return Executor(**dict(row)) if row else None
+        return _decode(Executor, row) if row else None
 
     def get_executor(self, executor_id: str) -> Executor | None:
         """O(log N) using executors primary key."""
@@ -745,7 +798,7 @@ class Ledger:
             "SELECT * FROM executors WHERE executor_id = ?",
             (executor_id,),
         ).fetchone()
-        return Executor(**dict(row)) if row else None
+        return _decode(Executor, row) if row else None
 
     def get_active_executors(
         self, since: datetime, limit: int = 50
@@ -756,7 +809,7 @@ class Ledger:
             "ORDER BY last_seen_ts DESC LIMIT ?",
             (since.isoformat(), limit),
         ).fetchall()
-        return [Executor(**dict(row)) for row in rows]
+        return [_decode(Executor, row) for row in rows]
 
     def get_role(self, role_id: str) -> Role | None:
         """O(log N) using roles primary key."""
@@ -764,7 +817,7 @@ class Ledger:
             "SELECT * FROM roles WHERE role_id = ?",
             (role_id,),
         ).fetchone()
-        return Role(**dict(row)) if row else None
+        return _decode(Role, row) if row else None
 
     def get_active_executor_for_role(self, role_id: str) -> Executor | None:
         """O(log N + K) using idx_executors_role; K = active executors for role."""
@@ -773,7 +826,7 @@ class Ledger:
             "ORDER BY last_seen_ts DESC LIMIT 1",
             (role_id,),
         ).fetchone()
-        return Executor(**dict(row)) if row else None
+        return _decode(Executor, row) if row else None
 
     def get_related_executors(
         self, executor: Executor, limit: int = 50
@@ -797,7 +850,7 @@ class Ledger:
         for row in rows:
             if row["executor_id"] in seen:
                 continue
-            related.append(Executor(**dict(row)))
+            related.append(_decode(Executor, row))
             seen.add(row["executor_id"])
 
         parent = self.get_executor(executor.parent_executor_id)

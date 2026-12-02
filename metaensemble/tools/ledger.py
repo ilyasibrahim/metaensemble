@@ -11,6 +11,7 @@ Usage:
     python -m metaensemble.tools.ledger by-executor <executor_id_or_alias> [--limit N]
     python -m metaensemble.tools.ledger by-task <task_id> [--limit N]
     python -m metaensemble.tools.ledger window <window_id>
+    python -m metaensemble.tools.ledger export [-o FILE]
 """
 from __future__ import annotations
 
@@ -84,6 +85,22 @@ def _cmd_window(ledger: Ledger, args) -> str:
     return "\n".join(lines)
 
 
+def _cmd_export(ledger: Ledger, args) -> str:
+    """Write every Run as one JSON object per line.
+
+    A copy for reading and analysis, made on request. It holds Runs only, so
+    it is not a backup of the Ledger; `metaensemble backup` is.
+    """
+    if args.output:
+        target = Path(args.output)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with target.open("w") as handle:
+            count = ledger.export_runs(handle)
+        return f"Exported {count} Run(s) to {target}"
+    ledger.export_runs(sys.stdout)
+    return ""
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="ledger")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -106,13 +123,18 @@ def main(argv: list[str] | None = None) -> int:
     p_window.add_argument("window")
     p_window.set_defaults(func=_cmd_window)
 
+    p_export = sub.add_parser("export", help="Write every Run as JSON lines (not a backup; see `metaensemble backup`)")
+    p_export.add_argument("-o", "--output", default=None, help="File to write (default: standard output)")
+    p_export.set_defaults(func=_cmd_export)
+
     args = parser.parse_args(argv)
 
     ledger = Ledger(db_path=db_path())
     ledger.initialize(migration_sql())
     output = args.func(ledger, args)
     ledger.close()
-    print(output)
+    if output:
+        print(output)
     return 0
 
 

@@ -432,3 +432,28 @@ def test_initialize_backfills_failure_reason_on_pre_existing_ledger(tmp_path):
     assert cols == cols_again
 
     ledger.close()
+
+
+def test_rows_with_columns_from_a_later_release_still_decode(tmp_path):
+    """A release that comes after this one may add columns. This one must
+    still be able to read the Ledger."""
+    from metaensemble.lib.ledger import canonical_migration_sql
+
+    db = tmp_path / "state" / "department.db"
+    ledger = Ledger(db_path=db)
+    ledger.initialize(canonical_migration_sql())
+    ledger.ensure_role(role_id="backend", version="1.0.0", spec_path="roles/backend.md", model_tier="sonnet")
+    ledger.upsert_executor(Executor("exec-1", "be-1a2", "backend", None, "2026-12-01T00:00:00+00:00",
+                                    "2026-12-01T00:00:00+00:00", "active"))
+    ledger.ensure_task(task_id="task-1", task_type="feature", status="open")
+    ledger.append_run(Run(
+        run_id="run-1", executor_id="exec-1", task_id="task-1", model="sonnet", tokens_in=1, tokens_out=2,
+        window_id="w", started_ts="2026-12-01T00:00:00+00:00", ended_ts="2026-12-01T00:01:00+00:00", outcome="ok",
+    ))
+    for table in ("runs", "executors", "roles"):
+        ledger._conn.execute(f"ALTER TABLE {table} ADD COLUMN added_later TEXT")
+
+    assert [run.run_id for run in ledger.get_recent_runs()] == ["run-1"]
+    assert ledger.get_executor_by_alias("be-1a2").executor_id == "exec-1"
+    assert ledger.get_role("backend").version == "1.0.0"
+    ledger.close()

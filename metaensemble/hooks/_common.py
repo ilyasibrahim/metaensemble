@@ -71,18 +71,34 @@ def state_dir() -> Path:
         return Path(override)
     ctx = current_project()
     if ctx is None:
-        raise NoProject(
-            "not inside a project that has adopted MetaEnsemble "
-            "(run `metaensemble adopt` in the project root)"
-        )
+        raise NoProject(_no_project_message())
     return ctx.state_dir
+
+
+def _no_project_message() -> str:
+    """Why there is no project here, and the command that would change that."""
+    from metaensemble.lib.project import find_legacy_root
+
+    try:
+        legacy = find_legacy_root(Path.cwd()) or find_legacy_root(os.environ.get("CLAUDE_PROJECT_DIR"))
+    except OSError:
+        legacy = None
+    if legacy is not None:
+        return (
+            f"`{legacy}` was adopted by an earlier version of MetaEnsemble and has not been "
+            "migrated (run `metaensemble migrate` in that folder)"
+        )
+    return (
+        "not inside a project that has adopted MetaEnsemble "
+        "(run `metaensemble adopt` in the project root)"
+    )
 
 
 def project_root() -> Path:
     """Return the adopted project's root folder. Raises `NoProject` outside one."""
     ctx = current_project()
     if ctx is None:
-        raise NoProject("not inside a project that has adopted MetaEnsemble")
+        raise NoProject(_no_project_message())
     return ctx.root
 
 
