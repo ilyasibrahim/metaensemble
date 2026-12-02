@@ -15,7 +15,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent))
 from metaensemble.hooks._common import (  # noqa: E402
     current_window_id,
     db_path,
-    jsonl_path,
     migration_sql,
 )
 from metaensemble.lib.config import effective_capacity_tokens, load_budget_config  # noqa: E402
@@ -81,7 +80,7 @@ def _format_standup_seven_day(seven_line: SevenDayLine, seven_d_window) -> str |
 
 
 def render() -> str:
-    ledger = Ledger(db_path=db_path(), jsonl_path=jsonl_path())
+    ledger = Ledger(db_path=db_path())
     ledger.initialize(migration_sql())
 
     config = load_budget_config()

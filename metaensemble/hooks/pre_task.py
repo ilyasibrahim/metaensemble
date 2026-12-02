@@ -36,16 +36,16 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent))
 
 from metaensemble.hooks._common import (  # noqa: E402
+    activate,
     current_window_id,
     db_path_for_state,
+    deactivate,
     emit,
-    jsonl_path_for_state,
     log_error,
     migration_sql,
-    project_root_from_payload,
     read_input,
-    state_dir_for_payload,
 )
+from metaensemble.lib import session_index  # noqa: E402
 from metaensemble.lib.config import effective_capacity_tokens, load_budget_config  # noqa: E402
 from metaensemble.lib.cost_gate import (  # noqa: E402
     CostGateDecision,
@@ -53,7 +53,6 @@ from metaensemble.lib.cost_gate import (  # noqa: E402
     evaluate,
     is_action_irreversible,
 )
-from metaensemble.lib.file_events import ActiveDispatch, write_active_dispatch  # noqa: E402
 from metaensemble.lib.ids import uuid7  # noqa: E402
 from metaensemble.lib.ledger import Ledger  # noqa: E402
 from metaensemble.lib.manifest import load_manifest  # noqa: E402
@@ -371,6 +370,13 @@ def _emit_decision_result(
 
 
 def run() -> int:
+    try:
+        return _run()
+    finally:
+        deactivate()
+
+
+def _run() -> int:
     payload = read_input()
     tool_name = payload.get("tool_name", "")
     tool_input = payload.get("tool_input", {}) or {}
@@ -388,11 +394,16 @@ def run() -> int:
     subagent_type = tool_input.get("subagent_type") or "general-purpose"
     prompt = tool_input.get("prompt") or ""
 
+    # A dispatch belongs to an adopted project, or MetaEnsemble stays out of
+    # it entirely: no gate, no stamp, nothing written.
+    ctx = activate(payload)
+    if ctx is None:
+        emit({"continue": True})
+        return 0
+
     markers = parse_markers(prompt)
-    run_state_dir = state_dir_for_payload(payload)
-    project_root = (
-        project_root_from_payload(payload) or Path.cwd().resolve(strict=False)
-    )
+    run_state_dir = ctx.state_dir
+    project_root = ctx.root
     manifest_id = markers.get("manifest_id")
     continuing_alias = markers.get("continuing_alias")
     explicit_task_id = markers.get("task_id")
@@ -421,10 +432,7 @@ def run() -> int:
             return 0
 
     try:
-        ledger = Ledger(
-            db_path=db_path_for_state(run_state_dir),
-            jsonl_path=jsonl_path_for_state(run_state_dir),
-        )
+        ledger = Ledger(db_path=db_path_for_state(run_state_dir))
         ledger.initialize(migration_sql())
 
         manifest_path, manifest_data, task_type, budget_from_manifest, early = (
@@ -454,7 +462,7 @@ def run() -> int:
             if budget_from_manifest is not None
             else estimate_tokens(prompt)
         )
-        config = load_budget_config()
+        config = load_budget_config(project_path=project_root / ".metaensemble" / "budgets.yaml")
         window_id = current_window_id()
         # Auto-calibrated capacity from observed historical peak. The
         # manual `window_capacity_tokens` is the floor; the runtime peak
@@ -507,9 +515,12 @@ def run() -> int:
             extra={
                 "transcript_path": payload.get("transcript_path"),
                 "tool_prompt_sha256": prompt_fingerprint(prompt),
-                # Links this stamp to the PostToolUse(Agent) payload that
-                # first exposes the runtime agentId correlation key.
+                # Links this stamp to the dispatch's own result, which is
+                # how the result finds its Run.
                 "tool_use_id": payload.get("tool_use_id"),
+                # The project this Run belongs to. Later events of the same
+                # dispatch may arrive from another working directory.
+                "project_root": str(project_root.resolve(strict=False)),
             },
         )
         if decision.state != GateState.BLOCK:
@@ -517,18 +528,12 @@ def run() -> int:
             ensure_task(ledger, task_id, task_type, manifest_path)
             write_pending(run_state_dir, pending)
             try:
-                write_active_dispatch(
-                    ActiveDispatch(
-                        session_id=session_id,
-                        run_id=pending.run_id,
-                        project_root=str(project_root.resolve(strict=False)),
-                        state_dir=str(run_state_dir.resolve(strict=False)),
-                        started_ts=pending.started_ts,
-                    )
-                )
-            except Exception as exc:
+                # A lookup hint so later events of this dispatch find the
+                # project even from another working directory.
+                session_index.add(session_id, run_state_dir)
+            except OSError as exc:
                 log_error(
-                    "active-dispatch-write-failed",
+                    "session-index-write-failed",
                     str(exc),
                     {"session_id": session_id, "run_id": pending.run_id},
                 )

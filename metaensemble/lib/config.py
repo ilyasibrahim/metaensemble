@@ -85,8 +85,23 @@ class BudgetConfig:
     auto_calibrate_capacity: bool = True
 
 
-def _load_yaml_if_exists(path: Path) -> dict[str, Any]:
-    if not path.exists():
+def _project_config_path(filename: str) -> Path | None:
+    """The adopted project's copy of a config file, or None outside a project.
+
+    The project is found by the one resolution rule, never from the bare
+    working directory: a session that has moved into a subfolder, or that
+    started above the project, still reads the project's own settings.
+    """
+    from metaensemble.lib.project import resolve_project
+
+    ctx = resolve_project(None)
+    if ctx is None:
+        return None
+    return ctx.root / ".metaensemble" / filename
+
+
+def _load_yaml_if_exists(path: Path | None) -> dict[str, Any]:
+    if path is None or not path.exists():
         return {}
     with path.open() as f:
         return yaml.safe_load(f) or {}
@@ -119,7 +134,7 @@ def load_budget_config(
     if user_path is None:
         user_path = Path.home() / ".metaensemble" / "budgets.yaml"
     if project_path is None:
-        project_path = Path.cwd() / ".metaensemble" / "budgets.yaml"
+        project_path = _project_config_path("budgets.yaml")
 
     core_defaults = {
         "thresholds": dict(_DEFAULT_THRESHOLDS),
@@ -386,7 +401,7 @@ def load_quality_config(
     if user_path is None:
         user_path = Path.home() / ".metaensemble" / "quality.yaml"
     if project_path is None:
-        project_path = Path.cwd() / ".metaensemble" / "quality.yaml"
+        project_path = _project_config_path("quality.yaml")
 
     core_defaults = {axis: dict(values) for axis, values in _DEFAULT_QUALITY.items()}
     merged = _merge(core_defaults, _load_yaml_if_exists(user_path))

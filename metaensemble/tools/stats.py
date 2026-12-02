@@ -17,7 +17,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent))
 from metaensemble.hooks._common import (  # noqa: E402
     current_window_id,
     db_path,
-    jsonl_path,
     migration_sql,
 )
 from metaensemble.lib.ledger import Ledger  # noqa: E402
@@ -42,7 +41,7 @@ def _kib(size_bytes: int) -> str:
 
 
 def render() -> str:
-    ledger = Ledger(db_path=db_path(), jsonl_path=jsonl_path())
+    ledger = Ledger(db_path=db_path())
     ledger.initialize(migration_sql())
 
     outcome_counts = ledger.get_outcome_counts()
@@ -59,9 +58,10 @@ def render() -> str:
     window_burn = ledger.get_window_burn(window_id)
     ledger.close()
 
+    # The write-ahead log holds rows not yet folded into the main file.
     db_size = _file_size(db_path())
-    jsonl_size = _file_size(jsonl_path())
-    total_size = db_size + jsonl_size
+    wal_size = _file_size(Path(str(db_path()) + "-wal"))
+    total_size = db_size + wal_size
     # total_runs > 0 here — the empty Ledger returned above.
     kib_per_run = total_size / 1024 / total_runs
 
@@ -83,7 +83,7 @@ def render() -> str:
         "| Store | Size |",
         "|---|---|",
         f"| SQLite (`department.db`) | {_kib(db_size)} |",
-        f"| JSONL mirror (`runs.jsonl`) | {_kib(jsonl_size)} |",
+        f"| Write-ahead log (`department.db-wal`) | {_kib(wal_size)} |",
         f"| Total | {_kib(total_size)} |",
         "",
         f"- Growth: {kib_per_run:.1f} KiB/Run "

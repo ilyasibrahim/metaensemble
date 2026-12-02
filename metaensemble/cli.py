@@ -31,6 +31,12 @@ def _normalize_layout(value: str) -> str:
 
 def cmd_init(args: argparse.Namespace) -> int:
     """Initialize `.metaensemble/` in the current working directory."""
+    from metaensemble.lib.project import refuses_adoption, write_adoption
+
+    refusal = refuses_adoption(Path.cwd())
+    if refusal:
+        print(f"init: {refusal}.", file=sys.stderr)
+        return 1
     target = Path.cwd() / ".metaensemble"
     if target.exists() and not args.force:
         print(f"{target} already exists; pass --force to reinitialize.", file=sys.stderr)
@@ -43,12 +49,13 @@ def cmd_init(args: argparse.Namespace) -> int:
     # history.
     from metaensemble.lib.installer import _ensure_project_state
     _ensure_project_state(Path.cwd())
+    write_adoption(Path.cwd())
 
     state = target / "state"
     budgets_target = target / "budgets.yaml"
     print(f"Initialized MetaEnsemble project state at {target}/")
+    print(f"  - Adoption record:  {target / 'adoption.json'}")
     print(f"  - Ledger database:  {state / 'department.db'}")
-    print(f"  - Append-only mirror: {state / 'runs.jsonl'}")
     print(f"  - Budget config:    {budgets_target}")
     print(f"  - Git ignore:       {target / '.gitignore'} (transient state excluded; declarations committable)")
     print(f"\n{EXPERIMENTAL_NOTICE}")
@@ -335,64 +342,40 @@ def cmd_manifest(args: argparse.Namespace) -> int:
 
 
 def cmd_reconcile(args: argparse.Namespace) -> int:
-    """Walk the pending-sidecar directory and reconcile stranded entries.
+    """Close pending Runs the operator knows are over.
 
-    Used after a runtime crash, `kill -9`, or budget-exhaustion exit, where
-    the PreToolUse hook stamped a sidecar but PostToolUse never fired. Each
-    stranded sidecar is written to the Ledger as a failed Run with a
-    `failure_reason` naming the cause, then deleted.
+    A pending Run is normally written to the Ledger only on evidence of how
+    it ended. This command is for the ones that will never get any: a runtime
+    crash, a `kill -9`. A Run that was seen to stop is written from that
+    observation. The rest are recorded as `unknown`: the operator knows they
+    ended, not how.
     """
     from datetime import timedelta
 
-    from metaensemble.hooks._common import db_path, jsonl_path, migration_sql, state_dir
-    from metaensemble.lib.ledger import Ledger
-    from metaensemble.lib.reconcile import reconcile_stale_pending
+    from metaensemble.hooks._common import state_dir
+    from metaensemble.lib.reconcile import settle_by_operator
 
+    older_than = timedelta(minutes=max(0, args.older_than_minutes))
+    closed = settle_by_operator(state_dir(), older_than=older_than, dry_run=args.dry_run)
     if args.dry_run:
-        # Dry-run path: count sidecars that would be reconciled without
-        # writing anything. Useful for `metaensemble reconcile --dry-run`
-        # to confirm cleanup before mutating the Ledger.
-        from metaensemble.lib.reconcile import _iter_pending
-        max_age = timedelta(minutes=max(0, args.older_than_minutes))
-        from datetime import datetime, timezone
-        cutoff = datetime.now(timezone.utc) - max_age
-        eligible: list[str] = []
-        for entry, pending in _iter_pending(state_dir()):
-            try:
-                ts = datetime.fromisoformat(pending.started_ts)
-                if ts.tzinfo is None:
-                    ts = ts.replace(tzinfo=timezone.utc)
-            except (TypeError, ValueError):
-                ts = datetime.fromtimestamp(entry.stat().st_mtime, tz=timezone.utc)
-            if ts <= cutoff:
-                eligible.append(pending.run_id)
-        print(f"Would reconcile {len(eligible)} pending sidecar(s) older than "
+        print(f"Would close {len(closed)} pending Run(s) older than "
               f"{args.older_than_minutes} minute(s).")
-        for run_id in eligible:
-            print(f"  - {run_id}")
+        for r in closed:
+            print(f"  - {r.run_id}")
         return 0
-
-    ledger = Ledger(db_path=db_path(), jsonl_path=jsonl_path())
-    ledger.initialize(migration_sql())
-    reconciled = reconcile_stale_pending(
-        ledger,
-        state_dir(),
-        max_age=timedelta(minutes=max(0, args.older_than_minutes)),
-    )
-    ledger.close()
-    print(f"Reconciled {len(reconciled)} pending sidecar(s).")
-    for r in reconciled:
-        print(f"  - {r.run_id}  task={r.task_id}  reason={r.reason}")
+    print(f"Closed {len(closed)} pending Run(s).")
+    for r in closed:
+        print(f"  - {r.run_id}  task={r.task_id}  outcome={r.outcome}  reason={r.reason}")
     return 0
 
 
 def cmd_relaunch(args: argparse.Namespace) -> int:
     """Print the relaunch context for an Executor, without dispatching a new Run."""
-    from metaensemble.hooks._common import db_path, jsonl_path, migration_sql
+    from metaensemble.hooks._common import db_path, migration_sql
     from metaensemble.lib.ledger import Ledger
     from metaensemble.lib.relaunch import prepare_relaunch, render_relaunch_context
 
-    ledger = Ledger(db_path=db_path(), jsonl_path=jsonl_path())
+    ledger = Ledger(db_path=db_path())
     ledger.initialize(migration_sql())
     ctx = prepare_relaunch(ledger, args.alias, full=args.full)
     ledger.close()
@@ -644,6 +627,12 @@ def cmd_adopt(args: argparse.Namespace) -> int:
     if not project.is_dir():
         print(f"adopt: project path is not a directory: {project}", file=sys.stderr)
         return 1
+    from metaensemble.lib.project import refuses_adoption, write_adoption
+
+    refusal = refuses_adoption(project)
+    if refusal:
+        print(f"adopt: {refusal}.", file=sys.stderr)
+        return 1
 
     # Snapshot pre-adoption state so we can name the side effects honestly.
     # The previous copy ("Unchanged. 0 action(s) applied") was misleading
@@ -704,6 +693,11 @@ def cmd_adopt(args: argparse.Namespace) -> int:
     report = apply_install(project_plan, project=project, dry_run=False)
     state_verb = "initialized" if not project_state_existed else "refreshed"
     print(f"Project state {state_verb}: {project_dir}/")
+    if not report.errors:
+        # The adoption record is what makes this folder a project. Only this
+        # command (and `migrate`, for projects adopted before 0.4.0) writes it.
+        record = write_adoption(project)
+        print(f"Adoption record: {project_dir / 'adoption.json'} (adopted {record.adopted_at[:10]})")
     if not report.applied and not report.errors:
         print(
             "Install actions: 0 applied "
@@ -758,6 +752,11 @@ def cmd_unadopt(args: argparse.Namespace) -> int:
         scope="project",
         dry_run=args.dry_run,
     )
+    if not args.dry_run and not report.errors:
+        from metaensemble.lib.project import remove_adoption
+
+        if remove_adoption(project):
+            print("Adoption record removed: the hooks no longer act in this folder.")
     verb = "Would reverse" if args.dry_run else "Reversed"
     print(f"{verb} {len(report.applied)} action(s) at project scope.")
     _print_action_report(
@@ -1437,7 +1436,15 @@ def main(argv: list[str] | None = None) -> int:
             migrate_vocabulary_state()
         except Exception:  # nosec B110 — migration must not break the CLI
             pass
-    return args.func(args)
+    from metaensemble.hooks._common import NoProject
+
+    try:
+        return args.func(args)
+    except NoProject as exc:
+        # A command that needs project state, run outside an adopted project.
+        # It says so and creates nothing.
+        print(f"metaensemble: {exc}", file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":

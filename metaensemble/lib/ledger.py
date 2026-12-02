@@ -4,21 +4,22 @@ All Ledger reads go through named functions in this module. Ad-hoc SQL
 elsewhere is forbidden by PERFORMANCE.md §3 R1. Each query function declares
 its complexity bound and the index it depends on.
 
-State files:
-- SQLite live cache:    .metaensemble/state/department.db
-- Append-only mirror:   .metaensemble/state/runs.jsonl
+State file: `.metaensemble/state/department.db` (SQLite, write-ahead log).
 
-The mirror is the source of truth for replay if the SQLite is lost.
+The Ledger is append-only: a Run row is inserted once and never updated.
+There is one store. To copy Runs out, use `export_runs`. To protect the whole
+database, including Executors, Roles and Tasks, use `metaensemble backup`,
+which goes through SQLite's own backup interface.
 """
 from __future__ import annotations
 
 import json
 import sqlite3
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass, fields
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Iterator
+from typing import IO, Iterator
 
 
 # --- Stable Ledger literals ----------------------------------------------
@@ -30,6 +31,9 @@ OUTCOME_PARTIAL = "partial"
 OUTCOME_INTERRUPTED = "interrupted"
 OUTCOME_BUDGET_EXCEEDED = "budget_exceeded"
 OUTCOME_RECORDING_FAILED = "recording_failed"
+# The Run is over and nothing observed says how it ended. Never used as a
+# stand-in for "interrupted", which needs the session to have been seen to end.
+OUTCOME_UNKNOWN = "unknown"
 
 ALLOWED_RUN_OUTCOMES = frozenset({
     OUTCOME_OK,
@@ -38,7 +42,20 @@ ALLOWED_RUN_OUTCOMES = frozenset({
     OUTCOME_INTERRUPTED,
     OUTCOME_BUDGET_EXCEEDED,
     OUTCOME_RECORDING_FAILED,
+    OUTCOME_UNKNOWN,
 })
+
+# What the runtime established about a Run, kept apart from what the agent
+# reported (`reported_outcome`) and from what a check verified (`verified_state`).
+RUNTIME_COMPLETED = "completed"            # a result was delivered
+RUNTIME_FAILED = "failed"                  # the runtime reported an error
+RUNTIME_ENDED_UNOBSERVED = "ended_unobserved"  # no longer running; nothing says how it ended
+RUNTIME_UNKNOWN = "unknown"
+
+VERIFIED = "verified"                      # every enabled axis ran and passed
+VERIFIED_FAILED = "failed"                 # an axis ran and did not pass
+VERIFIED_PARTIAL = "partial"               # nothing failed, but some axes did not run
+VERIFIED_NOT_RUN = "not_run"               # no axis ran
 
 
 # --- Data classes --------------------------------------------------------
@@ -91,6 +108,21 @@ class Run:
     cache_read_tokens: int = 0
     cache_create_tokens: int = 0
     orchestration_tokens: int = 0
+    # 004_lifecycle_evidence additions. Three things are kept apart: what the
+    # agent reported, what the runtime established, what a check verified.
+    reported_outcome: str | None = None    # ok | partial | failed, from the delivered report
+    runtime_outcome: str | None = None     # completed | failed | ended_unobserved | unknown
+    verified_state: str | None = None      # verified | failed | partial | not_run
+    end_evidence: str | None = None        # which observation closed the Run
+    end_exact: int | None = None           # 1: ended_ts is the observed end; 0: "ended by", an upper bound
+    tokens_source: str | None = None       # result | transcript | estimate
+    writer_version: str | None = None      # framework version that wrote the row
+    runtime_version: str | None = None     # runtime version that produced the Run
+    agent_id: str | None = None            # the runtime's id for the subagent
+    session_id: str | None = None          # the session that dispatched it
+
+
+_RUN_COLUMNS: tuple[str, ...] = tuple(f.name for f in fields(Run))
 
 
 def _parse_iso_datetime(raw: object) -> datetime | None:
@@ -209,6 +241,8 @@ _REQUIRED_TEXT_RUN_FIELDS = (
 _OPTIONAL_TEXT_RUN_FIELDS = (
     "brief_in_path", "brief_out_path", "deliverable_path", "failure_reason",
     "quality_state", "role_version", "requested_model_tier", "model_source",
+    "reported_outcome", "runtime_outcome", "verified_state", "end_evidence",
+    "tokens_source", "writer_version", "runtime_version", "agent_id", "session_id",
 )
 _JSON_TEXT_RUN_FIELDS = (
     "quality_findings_json", "deliverable_ref_json", "files_touched_json",
@@ -251,6 +285,9 @@ def _validate_run_for_persistence(run: Run) -> None:
         if not isinstance(value, int) or isinstance(value, bool):
             errors.append(f"{field} must be int, got {type(value).__name__}")
 
+    if run.end_exact is not None and run.end_exact not in (0, 1):
+        errors.append(f"end_exact must be 0, 1 or None, got {run.end_exact!r}")
+
     if isinstance(run.outcome, str) and run.outcome not in ALLOWED_RUN_OUTCOMES:
         errors.append(
             "outcome must be one of "
@@ -261,21 +298,28 @@ def _validate_run_for_persistence(run: Run) -> None:
         raise ValueError("invalid Run for Ledger persistence: " + "; ".join(errors))
 
 
+def canonical_migration_sql() -> str:
+    """The base schema script. Idempotent to apply."""
+    here = Path(__file__).resolve().parent.parent
+    return (here / "state" / "migrations" / "001_init.sql").read_text()
+
+
 # --- Ledger -------------------------------------------------------------
 
 
 class Ledger:
-    """SQLite + JSONL ledger. One instance per process; reuse across queries.
+    """SQLite ledger. One instance per process; reuse across queries.
 
     PERFORMANCE.md R4 (connection pooling): one connection per process,
     opened once. Hooks that fork into subprocesses each open their own.
     """
 
-    def __init__(self, db_path: Path | str, jsonl_path: Path | str):
+    def __init__(self, db_path: Path | str, jsonl_path: Path | str | None = None):
+        # `jsonl_path` is accepted and ignored. Releases before 0.4.0 wrote a
+        # second copy of every Run to that file; it was never read back, and
+        # the copy is no longer written.
         self.db_path = Path(db_path)
-        self.jsonl_path = Path(jsonl_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self.jsonl_path.parent.mkdir(parents=True, exist_ok=True)
         self._conn = sqlite3.connect(str(self.db_path), isolation_level=None)
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA foreign_keys = ON")
@@ -308,6 +352,9 @@ class Ledger:
         # columns the rebuild dropped on its way through. Idempotent —
         # `PRAGMA table_info` skips any column already present.
         self._add_missing_columns()
+        # 004: admit the `unknown` outcome. A CHECK constraint cannot be
+        # altered in place, so the table is rebuilt once, copying every column.
+        self._apply_unknown_outcome_migration()
         self._reclassify_recording_failed_salvage_rows()
 
     # Columns introduced after 001_init.sql. Each entry is
@@ -328,6 +375,18 @@ class Ledger:
         ("runs", "cache_read_tokens", "INTEGER NOT NULL DEFAULT 0"),
         ("runs", "cache_create_tokens", "INTEGER NOT NULL DEFAULT 0"),
         ("runs", "orchestration_tokens", "INTEGER NOT NULL DEFAULT 0"),
+        # 004_lifecycle_evidence: reported / runtime / verified kept apart,
+        # the evidence that closed the Run, and who wrote the row.
+        ("runs", "reported_outcome", "TEXT"),
+        ("runs", "runtime_outcome", "TEXT"),
+        ("runs", "verified_state", "TEXT"),
+        ("runs", "end_evidence", "TEXT"),
+        ("runs", "end_exact", "INTEGER"),
+        ("runs", "tokens_source", "TEXT"),
+        ("runs", "writer_version", "TEXT"),
+        ("runs", "runtime_version", "TEXT"),
+        ("runs", "agent_id", "TEXT"),
+        ("runs", "session_id", "TEXT"),
     )
 
     def _add_missing_columns(self) -> None:
@@ -369,6 +428,60 @@ class Ledger:
         script = (migrations_dir / "002_outcome_extended.sql").read_text()
         # `executescript` cannot wrap a PRAGMA-foreign-keys-OFF / BEGIN /
         # COMMIT sequence cleanly, so run statements separately.
+        self._conn.execute("PRAGMA foreign_keys = OFF")
+        try:
+            self._conn.executescript(script)
+        finally:
+            self._conn.execute("PRAGMA foreign_keys = ON")
+
+    def _apply_unknown_outcome_migration(self) -> None:
+        """Rebuild `runs` so its CHECK constraint admits `unknown`. Idempotent.
+
+        Guarded on the stored DDL, like the 002 rebuild. Every column present
+        in the old table is copied by name, so no data is dropped whatever
+        release created the database.
+        """
+        row = self._conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='runs'"
+        ).fetchone()
+        if row is None or "'unknown'" in (row[0] or ""):
+            return
+        info = self._conn.execute("PRAGMA table_info(runs)").fetchall()
+        column_defs: list[str] = []
+        names: list[str] = []
+        for _cid, name, col_type, notnull, default, pk in info:
+            names.append(name)
+            if name == "run_id":
+                column_defs.append("run_id TEXT PRIMARY KEY")
+                continue
+            if name == "outcome":
+                allowed = ", ".join(f"'{o}'" for o in sorted(ALLOWED_RUN_OUTCOMES))
+                column_defs.append(f"outcome TEXT NOT NULL CHECK (outcome IN ({allowed}))")
+                continue
+            piece = f"{name} {col_type or 'TEXT'}"
+            if name == "executor_id":
+                piece += " NOT NULL REFERENCES executors(executor_id)"
+            elif name == "task_id":
+                piece += " NOT NULL REFERENCES tasks(task_id)"
+            else:
+                if notnull:
+                    piece += " NOT NULL"
+                if default is not None:
+                    piece += f" DEFAULT {default}"
+            column_defs.append(piece)
+        cols = ", ".join(names)
+        script = (
+            "BEGIN;\n"
+            f"CREATE TABLE runs_v4 ({', '.join(column_defs)});\n"
+            f"INSERT INTO runs_v4 ({cols}) SELECT {cols} FROM runs;\n"
+            "DROP TABLE runs;\n"
+            "ALTER TABLE runs_v4 RENAME TO runs;\n"
+            "CREATE INDEX IF NOT EXISTS idx_runs_window   ON runs(window_id);\n"
+            "CREATE INDEX IF NOT EXISTS idx_runs_executor ON runs(executor_id);\n"
+            "CREATE INDEX IF NOT EXISTS idx_runs_task     ON runs(task_id);\n"
+            "CREATE INDEX IF NOT EXISTS idx_runs_ended_ts ON runs(ended_ts);\n"
+            "COMMIT;\n"
+        )
         self._conn.execute("PRAGMA foreign_keys = OFF")
         try:
             self._conn.executescript(script)
@@ -425,59 +538,22 @@ class Ledger:
         return cur.fetchone() is not None
 
     def append_run(self, run: Run) -> bool:
-        """Append a Run to SQLite and JSONL, idempotently by run_id.
+        """Append a Run, idempotently by run_id.
 
         Returns True when a new row was inserted, False when a row with this
-        run_id already existed (insert skipped via ON CONFLICT). The JSONL
-        mirror is appended *only on a real insert*, so re-finalizing or
-        re-reconciling the same run_id can never raise on the PRIMARY KEY and
-        never duplicates the JSONL mirror line.
-
-        SQLite write is transactional. JSONL append happens after SQLite
-        commits, so an orphaned JSONL line (without a SQLite row) is the
-        only failure mode, which `replay_from_jsonl` cleans up safely.
+        run_id already existed (insert skipped via ON CONFLICT). A Run is
+        written once: recording the same run_id again changes nothing, so
+        lifecycle events that arrive twice or in another order give one row.
         """
         _validate_run_for_persistence(run)
+        placeholders = ", ".join("?" for _ in _RUN_COLUMNS)
         with self.transaction() as conn:
             cur = conn.execute(
-                """
-                INSERT INTO runs (
-                    run_id, executor_id, task_id, model,
-                    tokens_in, tokens_out, window_id,
-                    started_ts, ended_ts, outcome,
-                    brief_in_path, brief_out_path, deliverable_path,
-                    failure_reason,
-                    quality_state, quality_findings_json,
-                    role_version, requested_model_tier, model_source,
-                    deliverable_ref_json,
-                    files_touched_json, tool_use_json, review_findings_json,
-                    cache_read_tokens, cache_create_tokens, orchestration_tokens
-                ) VALUES (
-                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
-                )
-                ON CONFLICT(run_id) DO NOTHING
-                """,
-                (
-                    run.run_id, run.executor_id, run.task_id, run.model,
-                    run.tokens_in, run.tokens_out, run.window_id,
-                    run.started_ts, run.ended_ts, run.outcome,
-                    run.brief_in_path, run.brief_out_path, run.deliverable_path,
-                    run.failure_reason,
-                    run.quality_state, run.quality_findings_json,
-                    run.role_version,
-                    run.requested_model_tier, run.model_source,
-                    run.deliverable_ref_json,
-                    run.files_touched_json, run.tool_use_json, run.review_findings_json,
-                    run.cache_read_tokens, run.cache_create_tokens,
-                    run.orchestration_tokens,
-                ),
+                f"INSERT INTO runs ({', '.join(_RUN_COLUMNS)}) VALUES ({placeholders}) "
+                "ON CONFLICT(run_id) DO NOTHING",
+                tuple(getattr(run, name) for name in _RUN_COLUMNS),
             )
-            inserted = cur.rowcount == 1
-        if inserted:
-            with self.jsonl_path.open("a") as f:
-                f.write(json.dumps(asdict(run)) + "\n")
-        return inserted
+            return cur.rowcount == 1
 
     def upsert_executor(self, executor: Executor) -> None:
         """Insert or update an Executor by executor_id."""
@@ -750,63 +826,16 @@ class Ledger:
                 (status, task_id),
             )
 
-    # --- Replay --------------------------------------------------------
+    # --- Export --------------------------------------------------------
 
-    def replay_from_jsonl(self) -> int:
-        """Reconstruct SQLite Runs from runs.jsonl. Returns lines processed.
+    def export_runs(self, out: IO[str]) -> int:
+        """Write every Run as one JSON object per line, oldest first.
 
-        Idempotent via INSERT OR IGNORE: running twice produces the same
-        SQLite state. Use after a database loss or migration. The caller
-        is responsible for restoring `roles`, `executors`, and `tasks`
-        from their respective sources before invoking this.
+        An on-request copy for reading and analysis. It is not a backup: it
+        holds Runs only. Returns the number of lines written.
         """
-        if not self.jsonl_path.exists():
-            return 0
         count = 0
-        with self.jsonl_path.open() as f:
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
-                d = json.loads(line)
-                with self.transaction() as conn:
-                    conn.execute(
-                        """
-                        INSERT OR IGNORE INTO runs (
-                            run_id, executor_id, task_id, model,
-                            tokens_in, tokens_out, window_id,
-                            started_ts, ended_ts, outcome,
-                            brief_in_path, brief_out_path, deliverable_path,
-                            failure_reason,
-                            quality_state, quality_findings_json,
-                            role_version, requested_model_tier, model_source,
-                            deliverable_ref_json,
-                            files_touched_json, tool_use_json, review_findings_json,
-                            cache_read_tokens, cache_create_tokens, orchestration_tokens
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                                  ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        (
-                            d["run_id"], d["executor_id"], d["task_id"], d["model"],
-                            d["tokens_in"], d["tokens_out"], d["window_id"],
-                            d["started_ts"], d["ended_ts"], d["outcome"],
-                            d.get("brief_in_path"),
-                            d.get("brief_out_path"),
-                            d.get("deliverable_path"),
-                            d.get("failure_reason"),
-                            d.get("quality_state"),
-                            d.get("quality_findings_json"),
-                            d.get("role_version"),
-                            d.get("requested_model_tier"),
-                            d.get("model_source"),
-                            d.get("deliverable_ref_json"),
-                            d.get("files_touched_json"),
-                            d.get("tool_use_json"),
-                            d.get("review_findings_json"),
-                            int(d.get("cache_read_tokens") or 0),
-                            int(d.get("cache_create_tokens") or 0),
-                            int(d.get("orchestration_tokens") or 0),
-                        ),
-                    )
-                count += 1
+        for row in self._conn.execute("SELECT * FROM runs ORDER BY started_ts, run_id"):
+            out.write(json.dumps(dict(row)) + "\n")
+            count += 1
         return count

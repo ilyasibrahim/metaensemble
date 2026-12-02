@@ -232,7 +232,12 @@ def test_session_summary_includes_run_level_outputs(state_root):
     )
     ledger.close()
 
-    code, out, _ = _invoke("session_summary.py", {}, state_root)
+    # The digest lists files that still exist in the project.
+    project = state_root.parent / "project"
+    (project / ".github").mkdir(parents=True)
+    (project / "CODE_OF_CONDUCT.md").write_text("# Code of conduct\n")
+    (project / ".github" / "CODEOWNERS").write_text("* @owner\n")
+    code, out, _ = _invoke("session_summary.py", {}, state_root, cwd=project)
 
     assert code == 0
     payload = json.loads(out)
@@ -770,6 +775,11 @@ def test_dispatch_project_marker_routes_run_to_target_ledger(tmp_path):
     target_project.mkdir(parents=True)
     _open_ledger(dev_state).close()
     _open_ledger(target_state).close()
+    # A named project is used only if it has adopted the framework.
+    (target_project / ".metaensemble" / "adoption.json").write_text(json.dumps({
+        "schema": 1, "adopted_at": "2026-01-01T00:00:00+00:00",
+        "framework_version": "test", "adoption_id": "target",
+    }))
 
     prompt = f"[project: {target_project}] implement the requested change"
     code, out, _ = _invoke(
@@ -850,6 +860,8 @@ def test_file_event_blocks_outside_active_project_root(state_root):
             "hook_event_name": "PreToolUse",
             "tool_name": "Edit",
             "session_id": "sess-boundary",
+            # A tool call made by a subagent carries the runtime's agent id.
+            "agent_id": "agent-under-test",
             "cwd": str(project_root),
             "tool_input": {"file_path": "../outside.css"},
         },
@@ -903,6 +915,8 @@ def test_file_event_blocks_metaensemble_owned_overlap_surface(tmp_path):
             "hook_event_name": "PreToolUse",
             "tool_name": "Edit",
             "session_id": "sess-overlap-owned",
+            # A tool call made by a subagent carries the runtime's agent id.
+            "agent_id": "agent-under-test",
             "cwd": str(project_root),
             "tool_input": {"file_path": "docs/work-log.md"},
         },
@@ -1057,6 +1071,8 @@ def test_file_event_blocks_other_claude_project_state_write(state_root):
             "hook_event_name": "PreToolUse",
             "tool_name": "Write",
             "session_id": "sess-other-claude-state",
+            # A tool call made by a subagent carries the runtime's agent id.
+            "agent_id": "agent-under-test",
             "cwd": str(project_root),
             "tool_input": {"file_path": str(runtime_file)},
         },
@@ -1101,7 +1117,9 @@ def test_file_event_records_files_touched_for_post_task(state_root):
             {
                 "hook_event_name": event_name,
                 "tool_name": "Edit",
-                "session_id": "sess-file-child",
+                "session_id": "sess-file",
+                # A tool call made by a subagent carries the runtime's agent id.
+                "agent_id": "agent-file",
                 "cwd": str(project_root),
                 "tool_input": {"file_path": "src/app.css"},
                 "tool_response": "ok",
@@ -1118,7 +1136,10 @@ def test_file_event_records_files_touched_for_post_task(state_root):
             "tool_name": "Task",
             "session_id": "sess-file",
             "tool_input": {"subagent_type": "frontend"},
-            "tool_response": "Done.",
+            "tool_response": {
+                "status": "completed", "agentId": "agent-file",
+                "content": [{"type": "text", "text": "Done."}],
+            },
         },
         state_root,
         cwd=project_root,

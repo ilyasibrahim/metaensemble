@@ -16,7 +16,7 @@ from pathlib import Path
 
 import yaml
 
-from metaensemble.hooks.post_task import _quality_files_from_manifest
+from metaensemble.lib.lifecycle import manifest_deliverables as _quality_files_from_manifest
 from metaensemble.lib.config import AxisCommand, load_quality_config
 from metaensemble.lib.cost_gate import GateState
 from metaensemble.lib.ids import uuid7

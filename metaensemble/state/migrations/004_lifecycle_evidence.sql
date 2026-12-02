@@ -1,0 +1,25 @@
+-- 004_lifecycle_evidence
+--
+-- Applied in code (`Ledger._add_missing_columns` and
+-- `Ledger._apply_unknown_outcome_migration`), because SQLite can neither add a
+-- column idempotently nor alter a CHECK constraint in place. This file
+-- documents the change; it holds no statements.
+--
+-- 1. `runs.outcome` admits one more value, `unknown`: the Run is over and
+--    nothing observed says how it ended. `interrupted` is kept for a Run whose
+--    session was seen to end while it was still running.
+--
+-- 2. Ten additive columns on `runs`:
+--      reported_outcome   what the agent said about its own work
+--      runtime_outcome    what the runtime established about the run
+--      verified_state     what the quality gate proved
+--      end_evidence       which observation closed the Run
+--      end_exact          1 when ended_ts is the observed end, 0 when it is
+--                         "ended by", an upper bound
+--      tokens_source      result | transcript | estimate
+--      writer_version     framework version that wrote the row
+--      runtime_version    runtime version that produced the Run
+--      agent_id           the runtime's id for the subagent
+--      session_id         the session that dispatched it
+--
+-- Rows written before this migration keep NULL in these columns.

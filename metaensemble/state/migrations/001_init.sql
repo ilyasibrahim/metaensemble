@@ -49,7 +49,8 @@ CREATE TABLE IF NOT EXISTS runs (
   ended_ts         TEXT NOT NULL,
   outcome          TEXT NOT NULL CHECK (outcome IN (
                      'ok', 'failed', 'partial',
-                     'interrupted', 'budget_exceeded', 'recording_failed'
+                     'interrupted', 'budget_exceeded', 'recording_failed',
+                     'unknown'
                    )),
   brief_in_path         TEXT,
   brief_out_path        TEXT,

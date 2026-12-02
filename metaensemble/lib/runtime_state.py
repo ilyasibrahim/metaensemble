@@ -27,6 +27,8 @@ Design choices:
 """
 from __future__ import annotations
 
+import os
+
 import json
 import time
 from dataclasses import dataclass
@@ -67,7 +69,13 @@ def claude_project_dir_for_cwd(
     `None` as "no runtime data available" and fall back gracefully.
     """
     home = home or Path.home()
-    cwd = (cwd or Path.cwd()).resolve()
+    if cwd is None:
+        # The runtime names its per-project folder after the folder the
+        # session started in. `CLAUDE_PROJECT_DIR` carries that and stays put
+        # when a shell command changes the working directory.
+        started_in = os.environ.get("CLAUDE_PROJECT_DIR")
+        cwd = Path(started_in) if started_in else Path.cwd()
+    cwd = cwd.resolve()
     candidate = home / ".claude" / "projects" / _encode_cwd_for_runtime(cwd)
     return candidate if candidate.is_dir() else None
 

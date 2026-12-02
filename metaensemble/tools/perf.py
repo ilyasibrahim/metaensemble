@@ -17,7 +17,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent))
 from metaensemble.hooks._common import (  # noqa: E402
     db_path,
     hooks_log_path,
-    jsonl_path,
     migration_sql,
 )
 from metaensemble.lib.ledger import Ledger  # noqa: E402
@@ -69,7 +68,7 @@ def _run_latency_ms(run) -> float | None:
 
 
 def render() -> str:
-    ledger = Ledger(db_path=db_path(), jsonl_path=jsonl_path())
+    ledger = Ledger(db_path=db_path())
     ledger.initialize(migration_sql())
     since = datetime.now(timezone.utc) - timedelta(hours=WINDOW_HOURS)
     runs = ledger.get_recent_runs(limit=500, since=since)

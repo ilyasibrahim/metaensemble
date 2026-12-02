@@ -1,6 +1,8 @@
 """Tests for Ledger CRUD and replay (metaensemble/lib/ledger.py)."""
 from __future__ import annotations
 
+import json
+
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -42,13 +44,12 @@ def test_append_run_persists_to_sqlite(tmp_ledger, sample_executor, sample_task)
     assert runs[0].run_id == run.run_id
 
 
-def test_append_run_appends_to_jsonl(tmp_ledger, sample_executor, sample_task):
-    run = _make_run(sample_executor.executor_id, sample_task)
-    tmp_ledger.append_run(run)
-
-    lines = tmp_ledger.jsonl_path.read_text().strip().splitlines()
-    assert len(lines) == 1
-    assert run.run_id in lines[0]
+def test_append_run_writes_no_second_copy(tmp_ledger, sample_executor, sample_task, tmp_path):
+    """The Ledger is one store. Releases before 0.4.0 also appended every Run
+    to `runs.jsonl`; nothing read it back, and it is no longer written."""
+    tmp_ledger.append_run(_make_run(sample_executor.executor_id, sample_task))
+    assert not (tmp_path / "runs.jsonl").exists()
+    assert not hasattr(tmp_ledger, "replay_from_jsonl")
 
 
 def test_append_run_is_idempotent_by_run_id(tmp_ledger, sample_executor, sample_task):
@@ -60,18 +61,6 @@ def test_append_run_is_idempotent_by_run_id(tmp_ledger, sample_executor, sample_
     assert tmp_ledger.append_run(run) is False
     rows = [r for r in tmp_ledger.get_recent_runs(limit=10) if r.run_id == run.run_id]
     assert len(rows) == 1
-
-
-def test_append_run_duplicate_does_not_duplicate_jsonl(
-    tmp_ledger, sample_executor, sample_task
-):
-    """The JSONL mirror is appended only on a real insert, so a duplicate
-    append must not add a second mirror line."""
-    run = _make_run(sample_executor.executor_id, sample_task)
-    tmp_ledger.append_run(run)
-    tmp_ledger.append_run(run)
-    lines = tmp_ledger.jsonl_path.read_text().strip().splitlines()
-    assert sum(1 for ln in lines if run.run_id in ln) == 1
 
 
 def test_run_exists_reflects_persistence(tmp_ledger, sample_executor, sample_task):
@@ -256,59 +245,28 @@ def test_get_active_executors_filters_by_recency(tmp_ledger, sample_role):
     assert "stale-bbb" not in aliases
 
 
-def test_replay_from_jsonl_is_idempotent(
-    tmp_ledger, sample_executor, sample_task, tmp_path
+def test_export_runs_writes_one_json_object_per_run(
+    tmp_ledger, sample_executor, sample_task
 ):
-    # Populate the original ledger.
-    for _ in range(5):
+    """`export_runs` is the on-request copy of the Runs, oldest first, with
+    every column. It is for reading and analysis, not a backup."""
+    import io
+
+    for _ in range(3):
         tmp_ledger.append_run(_make_run(
             sample_executor.executor_id,
             sample_task,
             role_version="1.0.0",
-            requested_model_tier="sonnet",
             files_touched_json='["src/app.py"]',
-            tool_use_json='[{"name":"Edit","count":1}]',
             cache_read_tokens=7,
-            cache_create_tokens=3,
         ))
-    original_jsonl = tmp_ledger.jsonl_path.read_text()
-
-    # Build a fresh DB pointing at the same JSONL.
-    new_ledger = Ledger(
-        db_path=tmp_path / "replay.db",
-        jsonl_path=tmp_ledger.jsonl_path,
-    )
-    new_ledger.initialize(MIGRATION_PATH.read_text())
-
-    # Restore role + executor + task before replay so FKs hold.
-    new_ledger._conn.execute(
-        "INSERT INTO roles (role_id, version, spec_path, model_tier, created_ts) "
-        "VALUES (?, ?, ?, ?, ?)",
-        (sample_executor.role_id, "1.0.0", "roles/backend.md", "sonnet",
-         datetime.now().isoformat()),
-    )
-    new_ledger.upsert_executor(sample_executor)
-    new_ledger._conn.execute(
-        "INSERT INTO tasks (task_id, task_type, status, created_ts) "
-        "VALUES (?, ?, ?, ?)",
-        (sample_task, "test", "open", datetime.now().isoformat()),
-    )
-
-    count1 = new_ledger.replay_from_jsonl()
-    count2 = new_ledger.replay_from_jsonl()
-    assert count1 == 5
-    assert count2 == 5  # All lines processed; INSERT OR IGNORE prevents dupes.
-
-    runs = new_ledger.get_recent_runs(limit=20)
-    assert len(runs) == 5
-    assert runs[0].role_version == "1.0.0"
-    assert runs[0].requested_model_tier == "sonnet"
-    assert runs[0].files_touched_json == '["src/app.py"]'
-    assert runs[0].cache_read_tokens == 7
-
-    new_ledger.close()
-    # JSONL must be unchanged by replay.
-    assert tmp_ledger.jsonl_path.read_text() == original_jsonl
+    out = io.StringIO()
+    assert tmp_ledger.export_runs(out) == 3
+    rows = [json.loads(line) for line in out.getvalue().splitlines()]
+    assert len(rows) == 3
+    assert rows[0]["role_version"] == "1.0.0" and rows[0]["cache_read_tokens"] == 7
+    assert "runtime_outcome" in rows[0] and "verified_state" in rows[0]
+    assert [r["started_ts"] for r in rows] == sorted(r["started_ts"] for r in rows)
 
 
 def test_failure_reason_round_trips_through_ledger(

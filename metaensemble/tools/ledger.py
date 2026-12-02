@@ -22,7 +22,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent))
 
 from metaensemble.hooks._common import (  # noqa: E402
     db_path,
-    jsonl_path,
     migration_sql,
 )
 from metaensemble.lib.ledger import Ledger, Run  # noqa: E402
@@ -109,7 +108,7 @@ def main(argv: list[str] | None = None) -> int:
 
     args = parser.parse_args(argv)
 
-    ledger = Ledger(db_path=db_path(), jsonl_path=jsonl_path())
+    ledger = Ledger(db_path=db_path())
     ledger.initialize(migration_sql())
     output = args.func(ledger, args)
     ledger.close()

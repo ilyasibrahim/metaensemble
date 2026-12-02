@@ -71,6 +71,15 @@ class TranscriptHarvest:
     cache_create_tokens: int = 0
     raw_message_count: int = 0
     errors: tuple[str, ...] = field(default_factory=tuple)
+    # Usage, counted once per message. The runtime can spread one message over
+    # several transcript records, each repeating the message's usage block.
+    input_tokens: int = 0
+    output_tokens: int = 0
+    message_count: int = 0
+    # The runtime version stamped on the records, when present.
+    runtime_version: str | None = None
+    # The report a subagent delivered through the hand-back tool, if it did.
+    handback_report: str | None = None
 
 
 def _iter_transcript_lines(path: Path) -> Iterable[dict[str, Any]]:
@@ -307,10 +316,14 @@ def walk_transcript(
     tool_counter: Counter[str] = Counter()
     tool_input_tokens: Counter[str] = Counter()
     model_observations: list[str] = []
-    cache_read = 0
-    cache_create = 0
     raw_count = 0
     errors: list[str] = []
+    # One entry per message and per tool call, however many records repeat them.
+    usage_by_message: dict[str, dict[str, Any]] = {}
+    models_seen: set[str] = set()
+    tool_ids_seen: set[str] = set()
+    runtime_version: str | None = None
+    handback_report: str | None = None
 
     records = list(_iter_transcript_lines(path))
     dispatch_indices = _select_dispatch_tool_use_indices(
@@ -349,32 +362,43 @@ def walk_transcript(
 
         # Assistant messages carry the model and may include content
         # blocks of type `tool_use` plus usage statistics.
+        if runtime_version is None and isinstance(record.get("version"), str):
+            runtime_version = record["version"]
         msg = record.get("message") if isinstance(record.get("message"), dict) else None
         if not isinstance(msg, dict):
             continue
         role = msg.get("role") or record.get("role")
         if role == "assistant":
+            message_id = msg.get("id")
+            message_key = message_id if isinstance(message_id, str) and message_id else f"#record-{idx}"
             model = normalize_model_identity(msg.get("model") or record.get("model"))
-            if model:
+            if model and message_key not in models_seen:
+                models_seen.add(message_key)
                 model_observations.append(model)
             usage = msg.get("usage") if isinstance(msg.get("usage"), dict) else None
             if usage and in_window:
-                try:
-                    cache_read += int(usage.get("cache_read_input_tokens") or 0)
-                    cache_create += int(usage.get("cache_creation_input_tokens") or 0)
-                except (TypeError, ValueError):
-                    errors.append("usage tokens unparseable")
+                # The last record of a message carries its final usage.
+                usage_by_message[message_key] = usage
 
         if not in_window:
             continue
 
-        for block in blocks:
+        for block_index, block in enumerate(blocks):
             if block.get("type") == "tool_use":
                 tool_name = block.get("name")
                 if not isinstance(tool_name, str) or not tool_name:
                     continue
+                block_id = block.get("id")
+                tool_key = block_id if isinstance(block_id, str) and block_id else f"#{idx}-{block_index}"
+                if tool_key in tool_ids_seen:
+                    continue
+                tool_ids_seen.add(tool_key)
                 tool_counter[tool_name] += 1
                 tool_input = block.get("input")
+                if tool_name == "SubagentHandback" and isinstance(tool_input, dict):
+                    message = tool_input.get("message")
+                    if isinstance(message, str) and message.strip():
+                        handback_report = message
                 if isinstance(tool_input, dict):
                     if tool_name in _FILE_WRITE_TOOLS:
                         fp = _extract_file_path(tool_input)
@@ -406,15 +430,43 @@ def walk_transcript(
         for name, count in sorted(tool_counter.items(), key=lambda kv: (-kv[1], kv[0]))
     )
 
+    totals = {"input_tokens": 0, "output_tokens": 0,
+              "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}
+    for usage in usage_by_message.values():
+        for key in totals:
+            try:
+                totals[key] += int(usage.get(key) or 0)
+            except (TypeError, ValueError):
+                errors.append("usage tokens unparseable")
+
     return TranscriptHarvest(
         files_touched=tuple(sorted(files)),
         tool_use=tool_stats,
         model_observations=tuple(model_observations),
-        cache_read_tokens=cache_read,
-        cache_create_tokens=cache_create,
+        cache_read_tokens=totals["cache_read_input_tokens"],
+        cache_create_tokens=totals["cache_creation_input_tokens"],
         raw_message_count=raw_count,
         errors=tuple(errors),
+        input_tokens=totals["input_tokens"],
+        output_tokens=totals["output_tokens"],
+        message_count=len(usage_by_message),
+        runtime_version=runtime_version,
+        handback_report=handback_report,
     )
+
+
+def agent_transcript_path(parent_transcript: Path | str | None, agent_id: str | None) -> Path | None:
+    """Where the runtime keeps a subagent's own transcript.
+
+    Observed on Claude Code 2.1.334: beside the session's transcript
+    `<dir>/<session>.jsonl`, at `<dir>/<session>/subagents/agent-<agentId>.jsonl`.
+    Returns the path only when the file exists.
+    """
+    if not parent_transcript or not agent_id:
+        return None
+    parent = Path(str(parent_transcript)).expanduser()
+    candidate = parent.with_suffix("") / "subagents" / f"agent-{agent_id}.jsonl"
+    return candidate if candidate.is_file() else None
 
 
 def dominant_model(harvest: TranscriptHarvest) -> str | None:

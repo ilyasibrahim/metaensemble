@@ -1,11 +1,16 @@
 #!/usr/bin/env python3
-"""Stop hook — renders a session digest for the Principal.
+"""Stop hook — settles finished background Runs and renders a digest.
 
-Per ARCHITECTURE.md §8: at session end, surfaces Executors active, Runs
-completed, recorded outputs, window percentage consumed. Reads from
-the Ledger; performs no model calls.
+A Stop is the end of a turn, not of the session. The runtime passes the list
+of work still in flight (`background_tasks`), and this hook uses it: a
+background Run the runtime no longer lists is over and is written to the
+Ledger; one it still lists is left alone. Then it surfaces Executors active,
+Runs completed, recorded outputs and window percentage consumed.
 
-Stdin: agent runtime's session-stop payload (informational; we ignore it).
+Outside an adopted project it shows the plan-usage lines only and touches no
+project state.
+
+Stdin: agent runtime's Stop payload.
 Stdout: JSON with a `systemMessage` containing the digest.
 Exit: 0 always.
 """
@@ -19,14 +24,13 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent))
 
 from metaensemble.hooks._common import (  # noqa: E402
+    activate,
     current_window_id,
-    db_path,
+    deactivate,
     emit,
-    jsonl_path,
     log_error,
     migration_sql,
     read_input,
-    state_dir,
 )
 from metaensemble.lib.config import effective_capacity_tokens, load_budget_config  # noqa: E402
 from metaensemble.lib.ledger import Ledger  # noqa: E402
@@ -39,7 +43,7 @@ from metaensemble.lib.native_state import (  # noqa: E402
     resolve_seven_day,
     resolve_window_report,
 )
-from metaensemble.lib.reconcile import reconcile_session_pending  # noqa: E402
+from metaensemble.lib.lifecycle import candidate_state_dirs, settle_turn  # noqa: E402
 from metaensemble.lib.runtime_state import (  # noqa: E402
     get_session_burn,
     get_window_burn as get_runtime_burn,
@@ -49,8 +53,8 @@ from metaensemble.lib.runtime_state import (  # noqa: E402
 SESSION_LOOKBACK_HOURS = 6  # generous; covers typical session duration
 
 
-def _deliverables_index_recent(within: timedelta) -> list[str]:
-    index = state_dir() / "deliverables_index.jsonl"
+def _deliverables_index_recent(within: timedelta, state_dir: Path) -> list[str]:
+    index = Path(state_dir) / "deliverables_index.jsonl"
     if not index.exists():
         return []
     cutoff = datetime.now(timezone.utc) - within
@@ -246,13 +250,17 @@ def _format_digest(
     report: WindowReport,
     seven_line: SevenDayLine,
     native,                       # NativeRateLimits | None
-    runs: int,
-    distinct_executors: int,
+    runs: int | None,
+    distinct_executors: int | None,
     outputs: list[str],
     session_main_tokens: int,     # window-scoped main agent tokens
     session_me_tokens: int,       # window-scoped MetaEnsemble Ledger tokens
     session_main_lifetime: int = 0,  # session-lifetime main agent tokens
+    gate_notes: list[str] | None = None,
 ) -> str:
+    # `runs` is None outside an adopted project: the plan-usage lines are
+    # user-level telemetry and are shown everywhere; the project lines need a
+    # Ledger and are left out.
     # The plan percentage and the raw project-scope token figures come
     # from different scopes and must not be displayed as if one explains
     # the other. The percentage (when present) is plan-wide; the token
@@ -288,6 +296,10 @@ def _format_digest(
             f"- This session lifetime: {session_main_lifetime:,} main-agent tokens "
             "(session started before current 5h window)"
         )
+    if runs is None:
+        if report.note:
+            lines.append(f"- Note: {report.note}")
+        return "\n".join(lines)
     lines.append(f"- Runs completed this session: {runs}")
     lines.append(f"- Executors active this session: {distinct_executors}")
     if report.note:
@@ -300,47 +312,40 @@ def _format_digest(
             lines.append(f"  - ...and {len(outputs) - 10} more")
     else:
         lines.append("- Outputs recorded: none")
+    for note in gate_notes or []:
+        lines.append(f"- {note}")
     return "\n".join(lines)
 
 
 def run() -> int:
-    payload = read_input()
-    session_id = (payload or {}).get("session_id") or ""
-    _cwd = (payload or {}).get("cwd")
-    project_root = Path(_cwd) if _cwd else None
+    try:
+        return _run()
+    finally:
+        deactivate()
+
+
+def _run() -> int:
+    payload = read_input() or {}
+    session_id = payload.get("session_id") or ""
+    ctx = activate(payload)
 
     try:
-        ledger = Ledger(db_path=db_path(), jsonl_path=jsonl_path())
-        ledger.initialize(migration_sql())
-
-        # Layer 1 reconcile: capture any pending sidecars belonging to the
-        # ending session as failed Runs before we render the digest, so
-        # the count below includes the interrupted Tasks.
+        # Settle this session's finished Runs first, so the digest counts them.
+        # `background_tasks` is the runtime's own list of what is still in
+        # flight; when the key is absent the runtime could not be asked.
+        gate_notes: list[str] = []
         if session_id:
-            reconcile_session_pending(ledger, state_dir(), session_id)
+            dirs = candidate_state_dirs(ctx.state_dir if ctx else None, session_id)
+            if dirs:
+                for written in settle_turn(dirs, session_id, payload.get("background_tasks")):
+                    if written.gate_summary:
+                        gate_notes.append(written.gate_summary)
 
         window_id = current_window_id()
-        # Prefer the runtime's view of the window; the Ledger only counts
-        # dispatched Runs, while the runtime counts everything the session
-        # touched (main agent's reads, edits, conversation turns).
-        ledger_burn = ledger.get_window_burn(window_id)
-        ledger_used = ledger_burn.total_tokens_in + ledger_burn.total_tokens_out
         runtime_burn = get_runtime_burn(window_id=window_id)
         runtime_used = runtime_burn.input_tokens + runtime_burn.output_tokens
-        used = max(runtime_used, ledger_used)
-        config = load_budget_config()
-        capacity = effective_capacity_tokens(config)
         native = load_native_rate_limits()
-        report = resolve_window_report(used, capacity, native)
         seven_line = resolve_seven_day(native)
-
-        since = datetime.now(timezone.utc) - timedelta(hours=SESSION_LOOKBACK_HOURS)
-        recent = ledger.get_recent_runs(limit=500, since=since)
-        distinct_executors = len({r.executor_id for r in recent})
-        outputs = _dedupe_preserve_order(
-            _deliverables_index_recent(timedelta(hours=SESSION_LOOKBACK_HOURS))
-            + _run_outputs_recent(ledger, recent, project_root)
-        )
 
         # Window-scoped session burn so the per-session line is
         # apples-to-apples with the 5h plan window above.
@@ -360,11 +365,41 @@ def run() -> int:
             session_burn_lifetime.input_tokens + session_burn_lifetime.output_tokens
             if session_burn_lifetime else 0
         )
+
+        if ctx is None:
+            # Not an adopted project: plan usage only, and no project state.
+            config = load_budget_config()
+            report = resolve_window_report(runtime_used, effective_capacity_tokens(config), native)
+            digest = _format_digest(
+                window_id=window_id, report=report, seven_line=seven_line, native=native,
+                runs=None, distinct_executors=None, outputs=[],
+                session_main_tokens=session_main_window, session_me_tokens=0,
+                session_main_lifetime=session_main_lifetime,
+            )
+            emit({"continue": True, "systemMessage": digest})
+            return 0
+
+        ledger = Ledger(db_path=ctx.db_path)
+        ledger.initialize(migration_sql())
+        # Prefer the runtime's view of the window; the Ledger only counts
+        # dispatched Runs, while the runtime counts everything the session
+        # touched (main agent's reads, edits, conversation turns).
+        ledger_burn = ledger.get_window_burn(window_id)
+        ledger_used = ledger_burn.total_tokens_in + ledger_burn.total_tokens_out
+        used = max(runtime_used, ledger_used)
+        config = load_budget_config(project_path=ctx.root / ".metaensemble" / "budgets.yaml")
+        capacity = effective_capacity_tokens(config)
+        report = resolve_window_report(used, capacity, native)
+
+        since = datetime.now(timezone.utc) - timedelta(hours=SESSION_LOOKBACK_HOURS)
+        recent = ledger.get_recent_runs(limit=500, since=since)
+        distinct_executors = len({r.executor_id for r in recent})
+        outputs = _dedupe_preserve_order(
+            _deliverables_index_recent(timedelta(hours=SESSION_LOOKBACK_HOURS), ctx.state_dir)
+            + _run_outputs_recent(ledger, recent, ctx.root)
+        )
         # MetaEnsemble share is scoped to the current 5h window via the
-        # Ledger query above (ledger_used). The Runs table has no
-        # session_id column, so this is an approximation: the assumption
-        # is that the Principal's dispatches in this window came from this
-        # session. For the typical solo-Principal workflow this holds.
+        # Ledger query above (ledger_used).
         session_me_window = ledger_used
 
         digest = _format_digest(
@@ -378,6 +413,7 @@ def run() -> int:
             session_main_tokens=session_main_window,
             session_me_tokens=session_me_window,
             session_main_lifetime=session_main_lifetime,
+            gate_notes=gate_notes,
         )
         emit({"continue": True, "systemMessage": digest})
         ledger.close()

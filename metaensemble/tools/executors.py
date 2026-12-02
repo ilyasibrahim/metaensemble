@@ -13,7 +13,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent))
 
 from metaensemble.hooks._common import (  # noqa: E402
     db_path,
-    jsonl_path,
     migration_sql,
 )
 from metaensemble.lib.ledger import Ledger  # noqa: E402
@@ -23,7 +22,7 @@ LOOKBACK_DAYS = 30
 
 
 def render() -> str:
-    ledger = Ledger(db_path=db_path(), jsonl_path=jsonl_path())
+    ledger = Ledger(db_path=db_path())
     ledger.initialize(migration_sql())
 
     since = datetime.now(timezone.utc) - timedelta(days=LOOKBACK_DAYS)

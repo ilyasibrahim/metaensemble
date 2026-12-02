@@ -2891,7 +2891,11 @@ def test_runner_uses_quoted_absolute_path(tmp_path):
     body = _runner_text("/usr/local/anaconda3/bin/python")
     assert body.startswith("#!/bin/sh\n")
     # Absolute path appears literally (no quoting needed for safe chars).
-    assert "exec /usr/local/anaconda3/bin/python -m metaensemble.cli" in body
+    assert "exec /usr/local/anaconda3/bin/python -c " in body
+    # The session's folder is kept off the import path: `python -m` would
+    # import a `metaensemble/` package found in the current directory.
+    assert " -m metaensemble" not in body
+    assert "from metaensemble.cli import main" in body
     # Tail forwards positional args.
     assert body.rstrip().endswith('"$@"')
 

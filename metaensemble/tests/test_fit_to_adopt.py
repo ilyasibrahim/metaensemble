@@ -23,8 +23,6 @@ import textwrap
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-import pytest
-
 ROOT = Path(__file__).resolve().parents[2]
 PY = sys.executable
 
@@ -181,15 +179,9 @@ def write_event(cwd: Path, home: Path, *, session: str, path: Path, agent_id: st
     return run_hook("file_event.py", payload, cwd=cwd, home=home)
 
 
-def defect(reason: str):
-    """Marks a test for a defect that existed at 0.3.0. Removed as each fix lands."""
-    return pytest.mark.xfail(strict=True, reason=f"defect at 0.3.0: {reason}")
-
-
 # --- Part a: where the framework writes ------------------------------------
 
 
-@defect("a state folder is created in the subfolder")
 def test_session_in_subfolder_uses_the_adopted_project(tmp_path, isolated_home):
     """Defect: a session whose working directory was a subfolder got its own state folder there."""
     project = adopted_project(tmp_path)
@@ -205,7 +197,6 @@ def test_session_in_subfolder_uses_the_adopted_project(tmp_path, isolated_home):
     assert len(runs(project)) == 1, "the Run was not recorded in the adopted project"
 
 
-@defect("project state is created in a folder that never adopted")
 def test_no_project_state_without_adoption(tmp_path, isolated_home):
     """Defect: every hook created project state in whatever folder the session was in."""
     folder = tmp_path / "never-adopted"
@@ -229,7 +220,6 @@ def test_no_project_state_without_adoption(tmp_path, isolated_home):
     assert not (folder / ".metaensemble").exists(), "project state was created in a folder that never adopted"
 
 
-@defect("the project is taken from the moved working directory")
 def test_cwd_moved_out_falls_back_to_session_project(tmp_path, isolated_home):
     """Defect: after `cd` to a folder outside the project, the dispatch was recorded there."""
     project = adopted_project(tmp_path)
@@ -243,7 +233,6 @@ def test_cwd_moved_out_falls_back_to_session_project(tmp_path, isolated_home):
     assert len(runs(project)) == 1
 
 
-@defect("a stray state folder is treated as a project")
 def test_state_folder_alone_is_not_adoption(tmp_path, isolated_home):
     """Defect: any folder holding `.metaensemble/state` was treated as a project."""
     project = adopted_project(tmp_path)
@@ -265,7 +254,6 @@ def test_state_folder_alone_is_not_adoption(tmp_path, isolated_home):
     assert not (lone / ".metaensemble" / "state" / "department.db").exists()
 
 
-@defect("the launcher imports from the session's folder")
 def test_launcher_ignores_package_in_cwd(tmp_path):
     """Defect: the launcher imported `metaensemble` from the session's folder, not the install."""
     from metaensemble.lib.installer import _runner_text
@@ -295,7 +283,6 @@ _SHORT = "<command-name>" + "/dispatch" + "</command-name>"
 _LONG = "ARGUMENTS" + ": x\nWhen the Principal invokes `/" + "dispatch`, follow the Coordinator " + "protocol."
 
 
-@defect("tool output is mistaken for a dispatch command")
 def test_dispatch_detector_ignores_tool_output(tmp_path, isolated_home):
     """Defect: tool output containing the detector's phrases blocked every file edit in the session."""
     project = adopted_project(tmp_path)
@@ -322,7 +309,6 @@ def test_dispatch_detector_still_sees_a_typed_command(tmp_path, isolated_home):
 # --- Part b: what a Run record says ----------------------------------------
 
 
-@defect("a foreground Run is never written on today's runtime")
 def test_foreground_result_with_agent_id_is_recorded(tmp_path, isolated_home):
     """Defect: on today's runtime a foreground result carries an agentId and its stop comes
     first, so the Run was never written."""
@@ -342,7 +328,6 @@ def test_foreground_result_with_agent_id_is_recorded(tmp_path, isolated_home):
     assert pending(project) == []
 
 
-@defect("a result is matched to the newest pending Run (A5)")
 def test_two_foreground_results_are_not_swapped(tmp_path, isolated_home):
     """Defect (A5): a result was matched to the newest pending Run of the session, not to its own."""
     project = adopted_project(tmp_path)
@@ -367,7 +352,6 @@ def _backdate(project: Path, hours: float) -> None:
         path.write_text(json.dumps(data))
 
 
-@defect("a running Run is swept as interrupted (A6)")
 def test_live_background_run_is_not_swept(tmp_path, isolated_home):
     """Defect (A6): a background Run older than an hour was recorded as interrupted while still running."""
     project = adopted_project(tmp_path)
@@ -389,7 +373,6 @@ def test_live_background_run_is_not_swept(tmp_path, isolated_home):
     assert "Finished the job." in report_text(project, rows[0])
 
 
-@defect("a Run is written at its first stop attempt")
 def test_blocked_stop_is_recorded_once_with_the_final_report(tmp_path, isolated_home):
     """Defect: a Run was written at its first stop attempt, so a blocked stop left a premature record."""
     project = adopted_project(tmp_path)
@@ -409,7 +392,6 @@ def test_blocked_stop_is_recorded_once_with_the_final_report(tmp_path, isolated_
     assert "Final report" in report_text(project, rows[0])
 
 
-@defect("an unobserved end has no honest record")
 def test_unobserved_end_is_unknown_not_interrupted(tmp_path, isolated_home):
     """Defect: a Run whose end nobody saw was recorded as interrupted, with an invented duration."""
     project = adopted_project(tmp_path)
@@ -424,7 +406,6 @@ def test_unobserved_end_is_unknown_not_interrupted(tmp_path, isolated_home):
     assert rows[0]["end_exact"] == 0
 
 
-@defect("a hand-back report is lost")
 def test_handback_report_is_captured(tmp_path, isolated_home):
     """Defect: a report delivered through the hand-back tool was lost, and the Run recorded no output."""
     project = adopted_project(tmp_path)
@@ -469,7 +450,6 @@ def _agent_transcript(tmp_path: Path) -> Path:
     return path
 
 
-@defect("usage is summed per transcript record")
 def test_usage_counted_once_per_message(tmp_path, isolated_home):
     """Defect: usage was summed per transcript record, so one message counted two or three times."""
     project = adopted_project(tmp_path)
@@ -491,7 +471,6 @@ def test_usage_counted_once_per_message(tmp_path, isolated_home):
     assert row["runtime_version"] == "2.1.334"
 
 
-@defect("main-session writes are attributed to a Run")
 def test_main_session_write_is_not_attributed(tmp_path, isolated_home):
     """Defect: files the main session wrote while a background Run was in flight were recorded as that Run's."""
     project = adopted_project(tmp_path)
@@ -511,7 +490,6 @@ def test_main_session_write_is_not_attributed(tmp_path, isolated_home):
     assert json.loads(rows[0]["files_touched_json"]) == ["work.py"]
 
 
-@defect("a claim is the only outcome a Run has")
 def test_reported_success_is_not_verified_success(tmp_path, isolated_home):
     """Defect: an agent's own claim of success was the only outcome a Run had."""
     project = adopted_project(tmp_path)
@@ -539,7 +517,6 @@ def test_subagent_write_outside_the_project_is_blocked(tmp_path, isolated_home):
     assert rc == 2 and out.get("continue") is False
 
 
-@defect("a leftover marker blocks another session")
 def test_stale_marker_does_not_block_another_session(tmp_path, isolated_home):
     """Defect: a marker left by a dispatch that never finished blocked another session's writes."""
     project = adopted_project(tmp_path)
@@ -564,7 +541,6 @@ def _axis(axes, name):
     return next(a for a in axes if a.name == name)
 
 
-@defect("failures read as passing (A1)")
 def test_correctness_axis_uses_exit_status(tmp_path):
     """Defect (A1): a suite with failures and no passes, or one that could not be collected, read as passing."""
     from metaensemble.lib.config import load_quality_config
@@ -598,7 +574,6 @@ def test_correctness_axis_uses_exit_status(tmp_path):
     assert axis.status == "passed"
 
 
-@defect("skipped checks read as clear (A2)")
 def test_unavailable_axis_is_not_clear():
     """Defect (A2): when no check could run, the gate said every configured axis was clear."""
     from metaensemble.lib.config import load_quality_config
@@ -612,7 +587,6 @@ def test_unavailable_axis_is_not_clear():
     assert decision.verified_state == "not_run"
 
 
-@defect("checks look for files in the hook's folder")
 def test_gate_runs_in_project_root(tmp_path, monkeypatch):
     """Defect: declared files were looked up from the hook's folder, so nothing was checked and all was 'clear'."""
     from metaensemble.lib.config import load_quality_config
@@ -633,7 +607,6 @@ def test_gate_runs_in_project_root(tmp_path, monkeypatch):
     assert _axis(missing, "security").status == "not_run"
 
 
-@defect("the gate runs only with a Manifest that declares deliverables")
 def test_every_finished_run_has_a_gate_result(tmp_path, isolated_home):
     """Defect: the gate ran only for Runs with a Manifest that declared deliverables, which was 4% of them."""
     project = adopted_project(tmp_path)

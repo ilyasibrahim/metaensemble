@@ -57,9 +57,8 @@ class _ReadOnlyLedger(Ledger):
     still ride the R1 named-query API while writes are refused by SQLite.
     """
 
-    def __init__(self, db_path: Path | str, jsonl_path: Path | str):
+    def __init__(self, db_path: Path | str, jsonl_path: Path | str | None = None):
         self.db_path = Path(db_path)
-        self.jsonl_path = Path(jsonl_path)
         uri = f"{self.db_path.resolve(strict=False).as_uri()}?mode=ro"
         self._conn = sqlite3.connect(uri, uri=True)
         self._conn.row_factory = sqlite3.Row
@@ -69,8 +68,8 @@ def open_readonly_ledger(state_dir: Path | None = None) -> Ledger | None:
     """Open this project's Ledger for reading only, or None when absent.
 
     Resolves the state directory the way the CLI tools do — the
-    METAENSEMBLE_STATE_DIR override, else `<cwd>/.metaensemble/state` —
-    unless an explicit directory is passed. Returns None when the Ledger DB
+    METAENSEMBLE_STATE_DIR override, else the adopted project the process
+    sits in — unless an explicit directory is passed. Returns None when the Ledger DB
     file does not exist yet, so callers degrade to an empty result on an
     uninitialized project rather than raising. The caller owns the returned
     connection and must close it.
@@ -79,7 +78,7 @@ def open_readonly_ledger(state_dir: Path | None = None) -> Ledger | None:
     db = resolved / "department.db"
     if not db.exists():
         return None
-    return _ReadOnlyLedger(db, resolved / "runs.jsonl")
+    return _ReadOnlyLedger(db)
 
 
 @contextmanager

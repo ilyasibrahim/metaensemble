@@ -99,7 +99,7 @@ def test_stats_tool_reports_growth_and_run_mix(state_root):
     # Footprint rows report on-disk sizes plus the derived growth constant
     # anchored to the PERFORMANCE.md §5.1 measurement.
     assert "department.db" in out
-    assert "runs.jsonl" in out
+    assert "runs.jsonl" not in out          # the second copy is no longer written
     assert "KiB/Run" in out
     assert "PERFORMANCE.md §5.1" in out
     # Top-Executor table joins alias + Role, busiest first.

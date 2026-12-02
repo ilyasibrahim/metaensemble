@@ -13,7 +13,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent))
 from metaensemble.hooks._common import (  # noqa: E402
     current_window_id,
     db_path,
-    jsonl_path,
     migration_sql,
 )
 from metaensemble.lib.config import effective_capacity_tokens, load_budget_config  # noqa: E402
@@ -98,7 +97,7 @@ def render() -> str:
     session_summary, /standup). That central function refuses to
     synthesize `0.0% used` when no live snapshot exists.
     """
-    ledger = Ledger(db_path=db_path(), jsonl_path=jsonl_path())
+    ledger = Ledger(db_path=db_path())
     ledger.initialize(migration_sql())
     config = load_budget_config()
     capacity = effective_capacity_tokens(config)

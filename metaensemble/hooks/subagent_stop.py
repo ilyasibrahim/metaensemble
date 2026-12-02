@@ -1,15 +1,20 @@
 #!/usr/bin/env python3
-"""SubagentStop hook: finalize a background dispatched Run, keyed by agentId.
+"""SubagentStop hook.
 
-Background Agent dispatches return from `PostToolUse(Agent)` at launch time,
-before the subagent has produced a result. `SubagentStop` fires when the
-subagent actually stops, carrying `agent_id`, `agent_transcript_path` (the
-subagent's own transcript), and `last_assistant_message` (its final output).
+A SubagentStop is a stop *attempt*: another hook may block it, and the
+subagent then carries on and stops again later. So this hook writes nothing
+to the Ledger. It stores what it saw on the pending Run of a background
+dispatch: when, the last message, the subagent's transcript, and the gate's
+result on what the subagent produced. A later stop overwrites it.
 
-We correlate strictly by `agent_id`, the per-dispatch key, not by session, so
-concurrent / fan-out dispatches in one session finalize independently. The hook
-no-ops when no agentId-keyed active dispatch matches (already finalized, or a
-synchronous runtime finalized in PostToolUse). It never blocks.
+The Run is written once, at the end of a turn or of the session, when the
+runtime no longer lists the subagent as running (see `lib/lifecycle.py`).
+
+A dispatch the session waited on needs nothing here: its own result arrives
+right after this event and carries everything.
+
+Hook contract: stdin = runtime payload; stdout = `{"continue": true}`; exit 0.
+It never blocks.
 """
 from __future__ import annotations
 
@@ -18,73 +23,47 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent))
 
-from metaensemble.hooks._common import emit, log_error, read_input  # noqa: E402
-from metaensemble.hooks.post_task import finalize_pending  # noqa: E402
-from metaensemble.lib.file_events import (  # noqa: E402
-    clear_active_dispatch_by_agent,
-    read_active_dispatch_by_agent,
+from metaensemble.hooks._common import (  # noqa: E402
+    activate,
+    deactivate,
+    emit,
+    log_error,
+    read_input,
 )
-from metaensemble.lib.recording import (  # noqa: E402
-    classify_failure_reason,
-    classify_outcome,
-    coerce_to_text,
-    extract_deliverable_path,
-)
-from metaensemble.lib.sidecar import read_pending  # noqa: E402
+from metaensemble.lib.lifecycle import candidate_state_dirs, record_stop  # noqa: E402
 
 
 def run() -> int:
+    try:
+        return _run()
+    finally:
+        deactivate()
+
+
+def _run() -> int:
     payload = read_input()
     agent_id = payload.get("agent_id")
     if not agent_id:
         emit({"continue": True})
         return 0
 
-    active = read_active_dispatch_by_agent(agent_id)
-    if active is None:
-        # No deferred dispatch for this agent (already finalized, or sync).
+    ctx = activate(payload)
+    session_id = payload.get("session_id") or ""
+    dirs = candidate_state_dirs(ctx.state_dir if ctx else None, session_id)
+    if not dirs:
         emit({"continue": True})
         return 0
 
-    run_state_dir = Path(active.state_dir)
-    project_root = Path(active.project_root)
-    pending = read_pending(run_state_dir, active.run_id)
-    if pending is None:
-        # Run already finalized elsewhere — drop the stale agent marker.
-        clear_active_dispatch_by_agent(agent_id)
-        emit({"continue": True})
-        return 0
-
-    last_message = payload.get("last_assistant_message")
-    transcript_path = (
-        payload.get("agent_transcript_path") or payload.get("transcript_path")
-    )
     try:
-        response_text = coerce_to_text(last_message)
-        outcome = classify_outcome(last_message) if last_message is not None else "ok"
-        failure_reason = (
-            classify_failure_reason(last_message) if outcome == "failed" else None
-        )
-        deliverable_path = extract_deliverable_path(last_message)
-        finalize_pending(
-            pending,
-            run_state_dir=run_state_dir,
-            project_root=project_root,
-            response_text=response_text,
-            outcome=outcome,
-            failure_reason=failure_reason,
-            deliverable_path=deliverable_path,
-            transcript_path=transcript_path,
-            session_id=active.session_id or (payload.get("session_id") or ""),
+        record_stop(
+            dirs,
+            agent_id=str(agent_id),
+            last_message=payload.get("last_assistant_message"),
+            agent_transcript=payload.get("agent_transcript_path"),
+            stop_hook_active=bool(payload.get("stop_hook_active")),
         )
     except Exception as exc:
-        log_error(
-            "subagent-stop-failed",
-            str(exc),
-            {"run_id": pending.run_id, "agent_id": agent_id},
-        )
-        emit({"continue": True})
-        return 0
+        log_error("subagent-stop-failed", str(exc), {"agent_id": agent_id})
 
     emit({"continue": True})
     return 0
