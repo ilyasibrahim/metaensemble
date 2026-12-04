@@ -563,6 +563,7 @@ def _clear(state_dir: Path, pending: PendingRun, agent_id: str | None) -> None:
     """Remove what a written Run left behind."""
     delete_pending(state_dir, pending.run_id)
     clear_agent_file_events(state_dir, agent_id)
+    _take_unmatched_stop(state_dir, agent_id)
     if pending.session_id and not pendings_for_session(state_dir, pending.session_id):
         session_index.discard(pending.session_id, state_dir)
 
@@ -570,9 +571,100 @@ def _clear(state_dir: Path, pending: PendingRun, agent_id: str | None) -> None:
 # --- Observations stored on the pending record -----------------------------
 
 
+def _unmatched_stop_dir(state_dir: Path) -> Path:
+    from metaensemble.lib.sidecar import pending_dir
+
+    return pending_dir(state_dir) / "unmatched-stops"
+
+
+def _unmatched_stop_path(state_dir: Path, agent_id: str) -> Path:
+    safe = "".join(ch if ch.isalnum() or ch in "-_." else "_" for ch in str(agent_id))
+    return _unmatched_stop_dir(state_dir) / f"{safe}.json"
+
+
+def _hold_unmatched_stop(dirs: Iterable[Path], session_id: str, agent_id: str, stop: dict[str, Any]) -> bool:
+    """Keep a stop that arrived before its Run was tied to the agent.
+
+    A background launch ties the runtime's agent id to the pending Run when
+    its result is processed. A stop that is processed first would find no Run
+    to belong to. It is held beside the session's pending Runs and picked up
+    when the launch is recorded. Nothing is held when the session has no Run
+    waiting to be tied to an agent: the stop is then not one of ours.
+    """
+    held = False
+    seen: set[Path] = set()
+    for state_dir, pending in session_pendings(dirs, session_id):
+        if (pending.extra or {}).get("agent_id") or Path(state_dir) in seen:
+            continue
+        seen.add(Path(state_dir))
+        target = _unmatched_stop_path(state_dir, agent_id)
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            tmp = target.with_name(target.name + ".tmp")
+            tmp.write_text(json.dumps({"session_id": session_id, "agent_id": agent_id, "stop": stop}))
+            tmp.replace(target)
+            held = True
+        except OSError:
+            continue
+    return held
+
+
+def _take_unmatched_stop(state_dir: Path, agent_id: str | None) -> dict[str, Any] | None:
+    """Remove and return the stop held for this agent, if there is one."""
+    if not agent_id:
+        return None
+    path = _unmatched_stop_path(state_dir, agent_id)
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError):
+        data = None
+    try:
+        path.unlink()
+    except OSError:
+        pass
+    stop = data.get("stop") if isinstance(data, dict) else None
+    return stop if isinstance(stop, dict) and stop.get("ts") else None
+
+
+def _drop_unmatched_stops(state_dir: Path, *, session_id: str | None = None,
+                          older_than: datetime | None = None) -> None:
+    """Discard held stops of a session that is over, or that nothing claimed in time."""
+    directory = _unmatched_stop_dir(state_dir)
+    if not directory.is_dir():
+        return
+    for path in directory.glob("*.json"):
+        try:
+            data = json.loads(path.read_text())
+        except (OSError, ValueError):
+            data = {}
+        if session_id is not None and data.get("session_id") != session_id:
+            continue
+        if older_than is not None:
+            try:
+                seen = datetime.fromisoformat(str((data.get("stop") or {}).get("ts")))
+                if seen.tzinfo is None:
+                    seen = seen.replace(tzinfo=timezone.utc)
+            except (TypeError, ValueError):
+                seen = None
+            if seen is not None and seen > older_than:
+                continue
+        try:
+            path.unlink()
+        except OSError:
+            pass
+
+
 def bind_agent(state_dir: Path, pending: PendingRun, agent_id: str) -> None:
-    """Record that the runtime launched this Run in the background as `agent_id`."""
-    update_pending(state_dir, pending.run_id, agent_id=agent_id, background=True)
+    """Record that the runtime launched this Run in the background as `agent_id`.
+
+    A stop that was processed before this launch is attached now, so the Run
+    is the same whichever of the two events was handled first.
+    """
+    updates: dict[str, Any] = {"agent_id": agent_id, "background": True}
+    held = _take_unmatched_stop(state_dir, agent_id)
+    if held is not None and not (pending.extra or {}).get("stop"):
+        updates["stop"] = held
+    update_pending(state_dir, pending.run_id, **updates)
 
 
 def record_report(dirs: Iterable[Path], agent_id: str | None, text: str | None) -> bool:
@@ -588,16 +680,26 @@ def record_report(dirs: Iterable[Path], agent_id: str | None, text: str | None) 
 
 
 def record_stop(dirs: Iterable[Path], *, agent_id: str | None, last_message: str | None,
-                agent_transcript: str | None, stop_hook_active: bool = False) -> str | None:
+                agent_transcript: str | None, stop_hook_active: bool = False,
+                session_id: str = "") -> str | None:
     """Store a stop attempt on a background Run's pending record.
 
     Nothing is written to the Ledger: another hook may block the stop, and the
     subagent then carries on. A later stop overwrites this one. The gate runs
     here, in the subagent's own time, so the result is ready when the Run is
     written. Returns the gate's summary to surface, if any.
+
+    A stop for an agent no pending Run is tied to yet is held until the launch
+    that ties it is recorded (see `bind_agent`).
     """
+    dirs = list(dirs)
     found = find_by_agent(dirs, agent_id)
     if found is None:
+        if agent_id and session_id:
+            _hold_unmatched_stop(dirs, session_id, str(agent_id), {
+                "ts": _now(), "last_message": last_message or "", "agent_transcript": agent_transcript,
+                "stop_hook_active": bool(stop_hook_active),
+            })
         return None
     state_dir, pending = found
     project_root = project_root_of(state_dir, pending)
@@ -769,6 +871,7 @@ def settle_session_end(dirs: Iterable[Path], session_id: str) -> list[Written]:
     running when the session ended, and are recorded as interrupted. No gate
     runs here: the runtime gives this hook very little time.
     """
+    dirs = list(dirs)
     written: list[Written] = []
     for state_dir, pending in session_pendings(dirs, session_id):
         evidence = _evidence_from_stop(pending, session_id=session_id, run_gate=False)
@@ -779,6 +882,8 @@ def settle_session_end(dirs: Iterable[Path], session_id: str) -> list[Written]:
                            evidence=evidence)
         if result is not None:
             written.append(result)
+    for state_dir in dirs:
+        _drop_unmatched_stops(state_dir, session_id=session_id)
     session_index.clear(session_id)
     return written
 
@@ -831,6 +936,7 @@ def settle_stale(state_dir: Path, *, current_session: str = "", now: datetime | 
     state_dir = Path(state_dir)
     written: list[Written] = []
     unresolved: list[PendingRun] = []
+    _drop_unmatched_stops(state_dir, older_than=now - (horizon if horizon is not None else DEFAULT_HORIZON))
     for pending in iter_pending(state_dir):
         if current_session and pending.session_id == current_session:
             continue

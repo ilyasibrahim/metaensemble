@@ -345,6 +345,101 @@ def test_two_foreground_results_are_not_swapped(tmp_path, isolated_home):
     assert "Frontend" in report_text(project, by_role["frontend"])
 
 
+def end_session(cwd: Path, home: Path, *, session: str, reason: str = "other"):
+    return run_hook("session_end.py", {
+        "hook_event_name": "SessionEnd", "session_id": session, "reason": reason,
+    }, cwd=cwd, home=home)
+
+
+# What identifies a Run or says when a hook happened to fire. Everything else
+# is the record, and must not depend on the order events were handled in.
+_NOT_THE_RECORD = ("run_id", "executor_id", "task_id", "alias", "started_ts", "ended_ts", "window_id",
+                   "deliverable_path", "deliverable_ref_json")
+
+
+def _the_record(project: Path) -> dict:
+    rows = runs(project)
+    assert len(rows) == 1, f"expected one Run, found {len(rows)}"
+    record = {key: value for key, value in rows[0].items() if key not in _NOT_THE_RECORD}
+    record["report"] = report_text(project, rows[0])
+    log = project / ".metaensemble" / "hooks" / "log.jsonl"
+    record["hook_errors"] = log.read_text() if log.exists() else ""
+    held = project / ".metaensemble" / "state" / "pending" / "unmatched-stops"
+    record["left_behind"] = sorted(p.name for p in pending(project)) + (
+        sorted(p.name for p in held.iterdir()) if held.exists() else []
+    )
+    return record
+
+
+FOREGROUND_ORDERS = {
+    "as observed": ["stop", "result", "turn"],
+    "the result first": ["result", "stop", "turn"],
+    "everything twice": ["stop", "stop", "result", "result", "turn", "turn"],
+    "no stop at all": ["result", "turn"],
+    "again after the write": ["stop", "result", "turn", "stop", "result", "turn", "end"],
+}
+
+BACKGROUND_ORDERS = {
+    "as observed": ["launch", "turn-while-running", "stop", "turn"],
+    "no turn end while it ran": ["launch", "stop", "turn"],
+    "everything twice": ["launch", "launch", "turn-while-running", "stop", "stop", "turn", "turn"],
+    "the stop handled before the launch": ["stop", "launch", "turn"],
+    "the session ends with no turn end": ["launch", "stop", "end"],
+    "again after the write": ["launch", "stop", "turn", "stop", "launch", "turn", "end"],
+}
+
+
+def _play(project: Path, home: Path, events: list[str]) -> dict:
+    report = "Implemented the change. All tests pass."
+    pre(project, home, session="s1", tool_use_id="t1")
+    for event in events:
+        if event == "stop":
+            subagent_stop(project, home, session="s1", agent_id="a1", last=report, background_tasks=[running("a1")])
+        elif event == "result":
+            post(project, home, session="s1", tool_use_id="t1", response=completed("a1", report))
+        elif event == "launch":
+            post(project, home, session="s1", tool_use_id="t1", response=launched("a1"))
+        elif event == "turn-while-running":
+            stop(project, home, session="s1", background_tasks=[running("a1")])
+        elif event == "turn":
+            stop(project, home, session="s1", background_tasks=[])
+        elif event == "end":
+            end_session(project, home, session="s1")
+        else:
+            raise AssertionError(event)
+    return _the_record(project)
+
+
+def test_foreground_events_in_any_order_give_the_same_record(tmp_path, isolated_home):
+    """Events handled twice, or in another order, must not change what is recorded."""
+    records = {
+        name: _play(adopted_project(tmp_path, f"fg-{index}"), isolated_home, events)
+        for index, (name, events) in enumerate(FOREGROUND_ORDERS.items())
+    }
+    expected = records["as observed"]
+    assert expected["outcome"] == "ok" and expected["end_evidence"] == "tool_result"
+    assert expected["report"].strip() == "Implemented the change. All tests pass."
+    assert expected["hook_errors"] == "" and expected["left_behind"] == []
+    for name, record in records.items():
+        assert record == expected, f"`{name}` gave a different record"
+
+
+def test_background_events_in_any_order_give_the_same_record(tmp_path, isolated_home):
+    """The same for a background dispatch, including a stop that is handled
+    before the launch that ties its agent to the Run."""
+    records = {
+        name: _play(adopted_project(tmp_path, f"bg-{index}"), isolated_home, events)
+        for index, (name, events) in enumerate(BACKGROUND_ORDERS.items())
+    }
+    expected = records["as observed"]
+    assert expected["outcome"] == "ok" and expected["end_evidence"] == "subagent_stop"
+    assert expected["runtime_outcome"] == "completed" and expected["end_exact"] == 1
+    assert expected["report"].strip() == "Implemented the change. All tests pass."
+    assert expected["hook_errors"] == "" and expected["left_behind"] == []
+    for name, record in records.items():
+        assert record == expected, f"`{name}` gave a different record"
+
+
 def _backdate(project: Path, hours: float) -> None:
     for path in pending(project):
         data = json.loads(path.read_text())

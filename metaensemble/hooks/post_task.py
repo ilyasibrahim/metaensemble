@@ -87,6 +87,33 @@ def _find_pending(dirs, payload: dict, session_id: str):
     return None
 
 
+def _already_recorded(dirs, payload: dict) -> bool:
+    """True when the Run this result belongs to is already in the Ledger."""
+    response = payload.get("tool_response")
+    if response is None:
+        response = payload.get("tool_output")
+    agent_id = response.get("agentId") if isinstance(response, dict) else None
+    if not agent_id:
+        return False
+    from metaensemble.lib.ledger import Ledger, canonical_migration_sql
+
+    for state_dir in dirs:
+        db = Path(state_dir) / "department.db"
+        if not db.is_file():
+            continue
+        try:
+            ledger = Ledger(db_path=db)
+            try:
+                ledger.initialize(canonical_migration_sql())
+                if ledger.run_exists_for_agent(str(agent_id)):
+                    return True
+            finally:
+                ledger.close()
+        except Exception:  # nosec B112 - an unreadable Ledger is not proof of anything
+            continue
+    return False
+
+
 def _handback(payload: dict) -> int:
     """Store a report a subagent delivered through the hand-back tool."""
     ctx = activate(payload)
@@ -127,11 +154,14 @@ def _run() -> int:
 
     found = _find_pending(dirs, payload, session_id)
     if found is None:
-        log_error(
-            "post-task-no-pending",
-            "no pending Run could be matched to this result; nothing was guessed",
-            {"session_id": session_id, "tool_use_id": payload.get("tool_use_id")},
-        )
+        # A result that is delivered a second time finds its Run already
+        # written. That is not an error and is not logged as one.
+        if not _already_recorded(dirs, payload):
+            log_error(
+                "post-task-no-pending",
+                "no pending Run could be matched to this result; nothing was guessed",
+                {"session_id": session_id, "tool_use_id": payload.get("tool_use_id")},
+            )
         emit({"continue": True})
         return 0
     state_dir, pending = found

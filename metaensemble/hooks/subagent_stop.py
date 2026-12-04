@@ -13,6 +13,9 @@ runtime no longer lists the subagent as running (see `lib/lifecycle.py`).
 A dispatch the session waited on needs nothing here: its own result arrives
 right after this event and carries everything.
 
+A stop can be handled before the launch that ties its agent to a Run has been
+recorded. It is then held, and attached when the launch is.
+
 Hook contract: stdin = runtime payload; stdout = `{"continue": true}`; exit 0.
 It never blocks.
 """
@@ -61,6 +64,7 @@ def _run() -> int:
             last_message=payload.get("last_assistant_message"),
             agent_transcript=payload.get("agent_transcript_path"),
             stop_hook_active=bool(payload.get("stop_hook_active")),
+            session_id=session_id,
         )
     except Exception as exc:
         log_error("subagent-stop-failed", str(exc), {"agent_id": agent_id})

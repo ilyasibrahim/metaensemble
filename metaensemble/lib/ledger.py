@@ -354,6 +354,9 @@ def schema_gaps(conn: sqlite3.Connection) -> list[str]:
     for index in _CREATE_INDEX.findall(canonical_migration_sql()):
         if index not in indexes:
             gaps.append(f"index `{index}` is missing")
+    for index, table, _column in Ledger._LATE_INDEXES:
+        if table in tables and index not in indexes:
+            gaps.append(f"index `{index}` is missing")
     return gaps
 
 
@@ -408,6 +411,7 @@ class Ledger:
         # 004: admit the `unknown` outcome. A CHECK constraint cannot be
         # altered in place, so the table is rebuilt once, copying every column.
         self._apply_unknown_outcome_migration()
+        self._create_late_indexes()
         self._reclassify_recording_failed_salvage_rows()
 
     # Columns introduced after 001_init.sql. Each entry is
@@ -441,6 +445,17 @@ class Ledger:
         ("runs", "agent_id", "TEXT"),
         ("runs", "session_id", "TEXT"),
     )
+
+    # Indexes on columns that were added after 001_init.sql. They cannot live
+    # in that script: on an older Ledger it runs before the columns exist.
+    # Each entry is (index_name, table, column).
+    _LATE_INDEXES: tuple[tuple[str, str, str], ...] = (
+        ("idx_runs_agent", "runs", "agent_id"),
+    )
+
+    def _create_late_indexes(self) -> None:
+        for index, table, column in self._LATE_INDEXES:
+            self._conn.execute(f"CREATE INDEX IF NOT EXISTS {index} ON {table}({column})")
 
     def _add_missing_columns(self) -> None:
         for table, column, column_type in self._BACKFILL_COLUMNS:
@@ -587,6 +602,14 @@ class Ledger:
         """True when a Run with this run_id is already recorded in SQLite."""
         cur = self._conn.execute(
             "SELECT 1 FROM runs WHERE run_id = ? LIMIT 1", (run_id,)
+        )
+        return cur.fetchone() is not None
+
+    def run_exists_for_agent(self, agent_id: str) -> bool:
+        """O(log N) using idx_runs_agent. True when the Run the runtime ran as
+        this agent is already recorded."""
+        cur = self._conn.execute(
+            "SELECT 1 FROM runs WHERE agent_id = ? LIMIT 1", (agent_id,)
         )
         return cur.fetchone() is not None
 
