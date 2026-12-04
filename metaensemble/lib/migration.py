@@ -22,6 +22,7 @@ import json
 import os
 import shutil
 import sqlite3
+import time
 from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -156,6 +157,33 @@ def _connect_readonly(path: Path, *, leave_no_trace: bool = False) -> sqlite3.Co
 
 def _connect(path: Path) -> sqlite3.Connection:
     return sqlite3.connect(str(path), isolation_level=None, timeout=BUSY_SECONDS)
+
+
+# SQLite's result codes for "another connection holds the lock".
+_SQLITE_BUSY, _SQLITE_LOCKED = 5, 6
+
+
+def _backup(source: sqlite3.Connection, target: sqlite3.Connection, *, what: str) -> None:
+    """Copy `source` into `target` through SQLite's backup interface, and give up
+    after `BUSY_SECONDS` if another process holds the lock.
+
+    The standard library's `backup` retries a locked database for ever. Left
+    alone, a restore would hang for as long as some other process kept a
+    write open. An abandoned copy leaves the target as it was: SQLite rolls
+    back what an unfinished backup wrote.
+    """
+    deadline = time.monotonic() + BUSY_SECONDS
+
+    def progress(status: int, _remaining: int, _total: int) -> None:
+        if status in (_SQLITE_BUSY, _SQLITE_LOCKED) and time.monotonic() >= deadline:
+            raise LedgerBusy(f"{what} is in use by another process")
+
+    try:
+        source.backup(target, progress=progress, sleep=0.05)
+    except sqlite3.Error as exc:
+        if _is_busy(exc):
+            raise LedgerBusy(f"{what} is in use by another process") from exc
+        raise
 
 
 # --- What is in a Ledger ---------------------------------------------------
@@ -447,7 +475,7 @@ def _copy_ledger_checked(source: Path, dest: Path) -> LedgerDigest:
         with closing(_connect_readonly(source)) as src:
             before = ledger_digest(src)
             with closing(_connect(dest)) as out:
-                src.backup(out)
+                _backup(src, out, what=f"the Ledger at {source}")
             after = ledger_digest(src)
         # The copy carries the source's write-ahead-log setting. Turn it off so
         # the snapshot is one self-contained file. This needs a connection
@@ -510,17 +538,15 @@ def _restore_ledger(snapshot_db: Path, target_db: Path) -> None:
         if not damaged:
             try:
                 with closing(_connect(target_db)) as dst:
-                    src.backup(dst)
+                    _backup(src, dst, what=f"the Ledger at {target_db}")
             except sqlite3.Error as exc:
-                if _is_busy(exc):
-                    raise LedgerBusy(f"the Ledger at {target_db} is in use by another process") from exc
                 raise SnapshotError(f"the snapshot could not be written to {target_db}: {exc}") from exc
             return
         fresh = target_db.with_name(target_db.name + ".restoring")
         if fresh.exists():
             fresh.unlink()
         with closing(_connect(fresh)) as dst:
-            src.backup(dst)
+            _backup(src, dst, what=f"the Ledger at {target_db}")
     for suffix in ("-wal", "-shm"):
         try:
             Path(str(target_db) + suffix).unlink()

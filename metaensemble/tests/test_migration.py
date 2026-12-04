@@ -800,3 +800,53 @@ def test_unadopt_forgets_the_adoption(tmp_path, home):
         "framework_version": record.framework_version, "adoption_id": record.adoption_id,
     }))
     assert not is_adopted(project)
+
+
+# --- Restoring while something else has the Ledger open ---------------------------
+
+
+def test_restore_with_a_reader_connected(tmp_path, home):
+    """A long-lived reader, such as the MCP server, has the Ledger open. The restore
+    goes through SQLite and the reader sees the restored contents afterwards."""
+    project = _legacy_project(tmp_path)
+    db = _db(project)
+    snapshot = M.take_snapshot(db.parent)
+    with closing(sqlite3.connect(db, isolation_level=None)) as conn:
+        conn.execute("DELETE FROM runs WHERE run_id = 'run-a1'")
+
+    reader = sqlite3.connect(db, isolation_level=None)
+    try:
+        assert reader.execute("SELECT COUNT(*) FROM runs").fetchone()[0] == len(LEGACY_RUNS) - 1
+
+        result = M.restore_snapshot(db.parent, snapshot.path)
+
+        assert result.runs_restored == len(LEGACY_RUNS)
+        assert reader.execute("SELECT COUNT(*) FROM runs").fetchone()[0] == len(LEGACY_RUNS)
+        assert reader.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+    finally:
+        reader.close()
+
+
+def test_restore_waits_for_a_writer_and_gives_up_without_changing_anything(tmp_path, home, monkeypatch):
+    """Another process is in the middle of a write. The restore does not replace the
+    file under it: it waits, then stops and leaves the Ledger as it is."""
+    project = _legacy_project(tmp_path)
+    db = _db(project)
+    snapshot = M.take_snapshot(db.parent)
+    monkeypatch.setattr(M, "BUSY_SECONDS", 0.3)
+
+    writer = sqlite3.connect(db, isolation_level=None)
+    try:
+        writer.execute("BEGIN IMMEDIATE")
+        writer.execute("DELETE FROM runs WHERE run_id = 'run-a2'")
+
+        with pytest.raises(M.SnapshotError):
+            M.restore_snapshot(db.parent, snapshot.path)
+
+        writer.execute("COMMIT")
+    finally:
+        writer.close()
+    assert "run-a2" not in _ids(db), "the writer's own change stands"
+    assert sorted(_ids(db)) == sorted(r[0] for r in LEGACY_RUNS if r[0] != "run-a2")
+    with closing(sqlite3.connect(db)) as conn:
+        assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
