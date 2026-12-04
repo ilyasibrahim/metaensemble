@@ -379,16 +379,41 @@ _NO_CHECK_REASON = {
 }
 
 
-def _same_request(recorded: dict[str, int] | None, last_request: dict[str, int]) -> bool:
-    """True when the transcript's last message is the request the result reports."""
-    if not recorded:
-        return False
-    return (
-        int(recorded.get("input_tokens") or 0) == last_request["tokens_in"]
-        and int(recorded.get("output_tokens") or 0) == last_request["tokens_out"]
-        and int(recorded.get("cache_read_input_tokens") or 0) == last_request["cache_read"]
-        and int(recorded.get("cache_creation_input_tokens") or 0) == last_request["cache_create"]
-    )
+_INPUT_SIDE = ("tokens_in", "cache_read", "cache_create")
+
+
+def whole_run_tokens(harvest: TranscriptHarvest, last_request: dict[str, int] | None) -> tuple[dict[str, int], str]:
+    """A Run's token totals from the agent's own transcript, and what to call them.
+
+    The transcript is counted once per message. The dispatch result's `usage`
+    describes one request, the final one, and only completes what the
+    transcript holds. A request is known by what went into it: its input and
+    cache counts.
+
+    - The transcript's last message is that request. Nothing is added, except
+      output tokens its record there is short of: a record written while the
+      reply was still arriving can hold a smaller count than the final one.
+    - The result's figures are the transcript's own totals. Then it is that
+      same total, on a runtime that reports one, and nothing is added.
+    - Otherwise the transcript had not caught up with the final request when
+      the result arrived, and that request is added, once.
+    """
+    used = {"tokens_in": harvest.input_tokens, "tokens_out": harvest.output_tokens,
+            "cache_read": harvest.cache_read_tokens, "cache_create": harvest.cache_create_tokens}
+    if last_request is None:
+        return used, "transcript"
+    last = harvest.last_usage or {}
+    recorded_last = {
+        "tokens_in": int(last.get("input_tokens") or 0),
+        "tokens_out": int(last.get("output_tokens") or 0),
+        "cache_read": int(last.get("cache_read_input_tokens") or 0),
+        "cache_create": int(last.get("cache_creation_input_tokens") or 0),
+    }
+    for known in (recorded_last, dict(used)):
+        if all(known[key] == last_request[key] for key in _INPUT_SIDE):
+            used["tokens_out"] += max(0, last_request["tokens_out"] - known["tokens_out"])
+            return used, "transcript"
+    return {key: used[key] + last_request[key] for key in used}, "transcript_plus_last_request"
 
 
 def _usage_tokens(result: dict[str, Any] | None) -> dict[str, int] | None:
@@ -442,17 +467,11 @@ def write_run(pending: PendingRun, *, state_dir: Path, project_root: Path,
         # Tokens. The dispatch result's `usage` covers the final request only,
         # not the Run: for a Run of three requests it equals the third. The
         # whole-Run total is the agent's own transcript, counted once per
-        # message. If the transcript had not caught up with the final request
-        # when the result arrived, that request is added. With no transcript
-        # the final request is all there is, and the row says so.
+        # message (`whole_run_tokens`). With no transcript the final request
+        # is all there is, and the row says so.
         last_request = _usage_tokens(evidence.result)
         if harvest is not None and own and harvest.message_count:
-            used = {"tokens_in": harvest.input_tokens, "tokens_out": harvest.output_tokens,
-                    "cache_read": harvest.cache_read_tokens, "cache_create": harvest.cache_create_tokens}
-            tokens_source = "transcript"
-            if last_request is not None and not _same_request(harvest.last_usage, last_request):
-                used = {key: used[key] + last_request[key] for key in used}
-                tokens_source = "transcript_plus_last_request"
+            used, tokens_source = whole_run_tokens(harvest, last_request)
         elif last_request is not None:
             used = last_request
             tokens_source = "result_last_request"

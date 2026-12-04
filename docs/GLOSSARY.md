@@ -336,7 +336,7 @@ A person tells the framework that the Runs still pending are over. Use it for th
 **Shape:** JSON file at `<project>/.metaensemble/state/pending/<run_id>.json`.
 **Analog:** Two-phase commit prepared record, outbox row awaiting confirmation.
 
-Written by the PreToolUse hook with the executor, task, role, model tier, started_ts, window, manifest pointer, and estimated input tokens. Later events add what they observed: the runtime's agent id, a stop attempt, a handed-back report, the gate's result. It is deleted when the Run is written. A record the Ledger refuses is moved to `pending/quarantine/` and logged once, so one bad record cannot fail every later hook.
+Written by the PreToolUse hook with the executor, task, role, model tier, started_ts, window, manifest pointer, and estimated input tokens. Later events add what they observed: the runtime's agent id, a stop attempt, a handed-back report, the gate's result. A stop or a handed-back report that arrives before the Run is tied to its agent is held under `pending/unmatched/` until it is. The record is deleted when the Run is written. A record the Ledger refuses is moved to `pending/quarantine/` and logged once, so one bad record cannot fail every later hook.
 
 ### `unknown` (outcome)
 **Shape:** Value of the `runs.outcome` column.
@@ -371,7 +371,7 @@ The framework version that wrote the row and the runtime version that produced t
 ### `tool_use_id`, `agent_id`
 **Shape:** TEXT columns on `runs`.
 
-Two ids the runtime gives a dispatch. `tool_use_id` names the dispatch call itself and is what ties a result to its Run. A result whose id matches no pending Run is never given to another one; if a Run with that id is already recorded, the result is a second delivery and is ignored. `agent_id` names the subagent the runtime ran, and is what ties its file writes, its stop and its handed-back report to the Run.
+Two ids the runtime gives a dispatch. `tool_use_id` names the dispatch call itself and is what ties a result to its Run. A result whose id matches no pending Run is never given to another one; if a Run with that id is already recorded, the result is a second delivery and is ignored. `agent_id` names the subagent the runtime ran, and is what ties its file writes, its stop and its handed-back report to the Run. It is also how a second delivery is recognized on a runtime that sends no `tool_use_id`.
 
 ### `requested_model_tier`
 **Shape:** TEXT column on `runs`.

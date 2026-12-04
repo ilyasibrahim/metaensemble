@@ -616,6 +616,30 @@ def test_a_result_with_no_id_is_matched_only_when_exactly_one_dispatch_fits(tmp_
     assert {r["tool_use_id"] for r in runs(project)} == {"A", "B"} and pending(project) == []
 
 
+def test_a_second_delivery_with_no_id_is_recognized_by_its_agent(tmp_path, isolated_home):
+    """A runtime that sends no id for the dispatch call, and a result delivered twice. The second delivery
+    names an agent whose Run is already recorded, so it is not handed to a dispatch with the same prompt."""
+    project = adopted_project(tmp_path)
+    pre(project, isolated_home, session="s", tool_use_id="A", prompt="The same task.")
+
+    def result_without_id() -> None:
+        run_hook("post_task.py", {
+            "hook_event_name": "PostToolUse", "tool_name": "Agent", "session_id": "s",
+            "tool_input": {"subagent_type": "backend", "prompt": "The same task."},
+            "tool_response": completed("agent-A", "First done."),
+        }, cwd=project, home=isolated_home)
+
+    result_without_id()
+    (row,) = runs(project)
+    assert row["agent_id"] == "agent-A" and row["tool_use_id"] == "A"
+
+    pre(project, isolated_home, session="s", tool_use_id="B", prompt="The same task.")
+    result_without_id()                 # delivered again, with B now the only dispatch waiting
+    assert len(runs(project)) == 1, "a second delivery was recorded as another dispatch's Run"
+    assert len(pending(project)) == 1, "the waiting dispatch lost its place"
+    assert "post-task-no-pending" not in hook_errors(project), "a second delivery is not an error"
+
+
 # --- A stop is not the end until the Run's own session confirms it ------------
 
 
@@ -814,13 +838,15 @@ def test_token_totals_cover_the_whole_run_however_it_was_dispatched(tmp_path, is
     """Defect: for a dispatch the session waited on, the totals were taken from the result's usage, which
     covers the last request only. A Run of two requests was recorded with half its tokens, and differently
     from the same Run dispatched in the background."""
+    # The runtime writes a message as several records. Each request is still counted once.
+    as_written = [TWO_REQUESTS[0], TWO_REQUESTS[0], TWO_REQUESTS[1], TWO_REQUESTS[1], TWO_REQUESTS[1]]
     foreground = _foreground_with_transcript(adopted_project(tmp_path, "fg"), isolated_home, tmp_path,
-                                             TWO_REQUESTS, LAST_REQUEST)
+                                             as_written, LAST_REQUEST)
 
     project = adopted_project(tmp_path, "bg")
     pre(project, isolated_home, session="s1", tool_use_id="t1")
     post(project, isolated_home, session="s1", tool_use_id="t1", response=launched("a1"))
-    transcript = own_transcript(tmp_path / "sessions" / "bg.jsonl", "a1", TWO_REQUESTS)
+    transcript = own_transcript(tmp_path / "sessions" / "bg.jsonl", "a1", as_written)
     subagent_stop(project, isolated_home, session="s1", agent_id="a1", last="Done.", transcript=transcript,
                   background_tasks=[running("a1")])
     stop(project, isolated_home, session="s1", background_tasks=[])
@@ -847,6 +873,30 @@ def test_a_last_request_the_transcript_does_not_hold_yet_is_added_once(tmp_path,
                                       TWO_REQUESTS[:1], LAST_REQUEST)
     assert (row["tokens_in"], row["tokens_out"]) == (200, 400)
     assert row["tokens_source"] == "transcript_plus_last_request"
+
+
+def test_a_final_request_recorded_with_a_partial_output_count_is_counted_once(tmp_path, isolated_home):
+    """A transcript record written while the reply was still arriving can hold a smaller output count than
+    the result gives for the same request. It is the same request, known by what went into it: its input
+    is counted once, and its output is the final count."""
+    partly_written = [TWO_REQUESTS[0], {"id": "m2", "usage": {**LAST_REQUEST, "output_tokens": 7}}]
+    row = _foreground_with_transcript(adopted_project(tmp_path), isolated_home, tmp_path,
+                                      partly_written, LAST_REQUEST)
+    assert (row["tokens_in"], row["tokens_out"]) == (200, 400), "the final request was counted twice"
+    assert (row["cache_read_tokens"], row["cache_create_tokens"]) == (1020, 1050)
+    assert row["tokens_source"] == "transcript"
+
+
+def test_a_result_that_reports_the_whole_total_is_not_added_to_it(tmp_path, isolated_home):
+    """A result whose figures are the transcript's own totals is that same total, and not one more
+    request to add."""
+    the_total = {"input_tokens": 200, "output_tokens": 400, "cache_read_input_tokens": 1020,
+                 "cache_creation_input_tokens": 1050}
+    row = _foreground_with_transcript(adopted_project(tmp_path), isolated_home, tmp_path,
+                                      TWO_REQUESTS, the_total)
+    assert (row["tokens_in"], row["tokens_out"]) == (200, 400), "the total was added to itself"
+    assert (row["cache_read_tokens"], row["cache_create_tokens"]) == (1020, 1050)
+    assert row["tokens_source"] == "transcript"
 
 
 def test_a_cleared_or_resumed_session_is_not_an_end(tmp_path, isolated_home):

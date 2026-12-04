@@ -71,12 +71,16 @@ def _find_pending(dirs, payload: dict, session_id: str):
     Only a runtime that sends no id at all is matched another way, and only
     when the match is the only one possible: the single waiting dispatch with
     the same prompt and Role, or, when the result carries no prompt to compare,
-    the single dispatch waiting. Without an id a second delivery cannot be
-    recognized, which is why this path is kept this narrow.
+    the single dispatch waiting. A result that names an agent whose Run is
+    already recorded is a second delivery and is matched to nothing. A result
+    with neither id cannot be recognized as a second delivery, which is why
+    this path is kept this narrow.
     """
     tool_use_id = payload.get("tool_use_id")
     if tool_use_id:
         return find_by_tool_use(dirs, tool_use_id)
+    if _already_recorded(dirs, payload):
+        return None
     waiting = [
         (state_dir, pending)
         for state_dir, pending in session_pendings(dirs, session_id)
