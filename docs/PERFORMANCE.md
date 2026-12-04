@@ -123,6 +123,9 @@ def get_ok_verification_counts() -> dict[str, int]:
 def run_exists_for_agent(agent_id: str) -> bool:
     """O(log N) using idx_runs_agent."""
 
+def run_exists_for_tool_use(tool_use_id: str) -> bool:
+    """O(log N) using idx_runs_tool_use."""
+
 def get_executor_run_counts(limit: int = 5) -> list[ExecutorRunCount]:
     """O(N + E log E) riding idx_runs_executor as a covering index plus
     the executors primary key for the join; LIMIT-bounded (R5)."""
@@ -152,6 +155,7 @@ A new query that introduces a new `WHERE` column requires a corresponding index 
 
 ```sql
 CREATE INDEX idx_runs_agent          ON runs(agent_id);
+CREATE INDEX idx_runs_tool_use       ON runs(tool_use_id);
 ```
 
 ### R3 — Compiled-validator cache
@@ -248,10 +252,10 @@ The Ledger grows linearly with Run count, and the constant is small. Measured on
 
 | Runs | SQLite, no check findings | SQLite, findings on all five axes |
 |---|---|---|
-| 500 | 700 KiB | 2,200 KiB |
-| 1,000 | 1,316 KiB | 4,320 KiB |
+| 500 | 724 KiB | 2,224 KiB |
+| 1,000 | 1,360 KiB | 4,364 KiB |
 
-That is roughly **1.3 KiB per Run** when the deliverable check had nothing to report, and **4.3 KiB per Run** when it stored findings for all five axes; the findings are what a row mostly consists of. Versions before 0.4.0 also wrote a JSON-lines copy of every Run, which is no longer written. Projected forward: a project that dispatches 50 Runs a day for a working year lands between 16 and 54 MiB — well inside what a single SQLite writer sustains. The number to watch is not disk but writer concurrency, covered in §6: if parallel Executors ever contend on writes, the data layer is rethought before the file size matters.
+That is roughly **1.4 KiB per Run** when the deliverable check had nothing to report, and **4.4 KiB per Run** when it stored findings for all five axes; the findings are what a row mostly consists of. Versions before 0.4.0 also wrote a JSON-lines copy of every Run, which is no longer written. Projected forward: a project that dispatches 50 Runs a day for a working year lands between 17 and 54 MiB — well inside what a single SQLite writer sustains. The number to watch is not disk but writer concurrency, covered in §6: if parallel Executors ever contend on writes, the data layer is rethought before the file size matters.
 
 Reports and Deliverables are files on disk outside the Ledger and dominate total footprint on prose-heavy projects; the Ledger stores paths to them, not their content. Every Run that delivers a report leaves one file under the report root. Snapshots taken by `metaensemble backup` and `metaensemble migrate` are full copies of the database and are kept until you delete them.
 

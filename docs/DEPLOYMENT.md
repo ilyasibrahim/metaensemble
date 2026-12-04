@@ -243,7 +243,7 @@ each settles only its own Runs, and a Run is inserted once. The Ledger is a
 single-writer SQLite database; sharing one project's Ledger between machines
 is not supported.
 
-**Storage.** Measured Ledger growth is between 1.3 and 4.3 KiB per Run,
+**Storage.** Measured Ledger growth is between 1.4 and 4.4 KiB per Run,
 depending on how much the deliverable check stored (see PERFORMANCE.md §5.1).
 Reports and Deliverables are separate files and dominate footprint on
 prose-heavy projects. Snapshots are full copies of the database and stay until

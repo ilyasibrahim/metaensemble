@@ -116,7 +116,8 @@ class Run:
     verified_state: str | None = None      # verified | failed | partial | not_run
     end_evidence: str | None = None        # which observation closed the Run
     end_exact: int | None = None           # 1: ended_ts is the observed end; 0: "ended by", an upper bound
-    tokens_source: str | None = None       # result | transcript | estimate
+    # transcript | transcript_plus_last_request | result_last_request | estimate
+    tokens_source: str | None = None
     writer_version: str | None = None      # framework version that wrote the row
     runtime_version: str | None = None     # runtime version that produced the Run
     agent_id: str | None = None            # the runtime's id for the subagent

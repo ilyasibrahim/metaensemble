@@ -203,7 +203,10 @@ which evidence (`end_evidence`). Four limits follow.
   send that list, no stop is confirmed and a background Run is written
   when its session ends. A Run closed after a stop that was never
   confirmed keeps its report and is given no exact end time. Another
-  session starting never closes a Run.
+  session starting never closes a Run. So a background Run that is still
+  pending when its session is cleared is not confirmed by a session that
+  follows under a new id: it is closed by `metaensemble reconcile`, or
+  at the horizon.
 - **Token figures are as good as the transcript.** A Run's totals are
   read from the subagent's own transcript, once per message. The usage a
   dispatch result carries covers its final request only (documented, and
@@ -291,8 +294,8 @@ fixtures and baseline cells are present in the run.
   load-tested. One project's Ledger shared between machines is not
   supported.
 - **Local storage**: The Ledger is one SQLite database under
-  `<project>/.metaensemble/state/`. Measured size is between 1.3 and
-  4.3 KiB per Run, depending on how much the deliverable check stored
+  `<project>/.metaensemble/state/`. Measured size is between 1.4 and
+  4.4 KiB per Run, depending on how much the deliverable check stored
   (PERFORMANCE.md §5.1). Reports are files under the project's report
   root, one per Run that delivered one. A plain copy of the database
   file can miss committed Runs; `metaensemble backup` takes a checked
@@ -304,7 +307,7 @@ fixtures and baseline cells are present in the run.
 |---|---|
 | The Principal misreads an uncalibrated model label as authoritative. | This system card and the failure-mode catalog name the limitation. Domain-specific confidence claims require an independently labeled calibration set. |
 | A reported success is read as a verified one. | The two are separate fields. Every command prints `ok (reported)` or `ok (verified)`, and the Coordinator's protocol tells it to relay the difference. |
-| Pending Runs accumulate after a crash. | Session start reports how many are unresolved and how old the oldest is; they are recorded as `unknown` at the horizon, or at once with `metaensemble reconcile`. A record the Ledger refuses is quarantined under `pending/quarantine/` instead of failing every later hook, and `metaensemble doctor` (`C13`) lists it. |
+| Pending Runs accumulate after a crash. | Session start reports how many are unresolved and how old the oldest is; they are recorded at the horizon, or at once with `metaensemble reconcile`: from the report of their last stop when they had one, otherwise as `unknown`. A record the Ledger refuses is quarantined under `pending/quarantine/` instead of failing every later hook, and `metaensemble doctor` (`C13`) lists it. |
 | Python quality runners are absent in the Principal's environment. | An axis whose tool is missing is recorded as `not_run` with the reason, the Run is at best `partial`, and the summary names the axes that did not run. The default install profile `[test]` includes the runners. |
 | A project adopted with an earlier version stops being recorded after an upgrade. | By design, until it is migrated: the Ledger is not changed without a snapshot. Session start says so in that project, `metaensemble doctor` (`C4`, `C14`) and `metaensemble projects` list such projects, and `metaensemble migrate` moves them. |
 | A copy of the Ledger loses Runs, or a migration damages it. | `metaensemble backup` and `migrate` snapshot through SQLite's backup interface, compare the snapshot with the Ledger table by table, and restore it in a scratch folder before relying on it. A migration that cannot finish puts the snapshot back. |

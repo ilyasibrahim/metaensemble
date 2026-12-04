@@ -343,9 +343,10 @@ def cmd_reconcile(args: argparse.Namespace) -> int:
 
     A pending Run is normally written to the Ledger only on evidence of how
     it ended. This command is for the ones that will never get any: a runtime
-    crash, a `kill -9`. A Run that was seen to stop is written from that
-    observation. The rest are recorded as `unknown`: the operator knows they
-    ended, not how.
+    crash, a `kill -9`. A Run that was seen to stop is written from the
+    report of that stop. The rest are recorded as `unknown`: the operator
+    knows they ended, not how. Either way the end is recorded as "ended by"
+    now, an upper bound.
     """
     from datetime import timedelta
 

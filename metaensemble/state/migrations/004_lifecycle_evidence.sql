@@ -9,17 +9,19 @@
 --    nothing observed says how it ended. `interrupted` is kept for a Run whose
 --    session was seen to end while it was still running.
 --
--- 2. Ten additive columns on `runs`:
+-- 2. Eleven additive columns on `runs`:
 --      reported_outcome   what the agent said about its own work
 --      runtime_outcome    what the runtime established about the run
 --      verified_state     what the quality gate proved
 --      end_evidence       which observation closed the Run
 --      end_exact          1 when ended_ts is the observed end, 0 when it is
 --                         "ended by", an upper bound
---      tokens_source      result | transcript | estimate
+--      tokens_source      transcript | transcript_plus_last_request |
+--                         result_last_request | estimate
 --      writer_version     framework version that wrote the row
 --      runtime_version    runtime version that produced the Run
 --      agent_id           the runtime's id for the subagent
 --      session_id         the session that dispatched it
+--      tool_use_id        the runtime's id for the dispatch call itself
 --
 -- Rows written before this migration keep NULL in these columns.
