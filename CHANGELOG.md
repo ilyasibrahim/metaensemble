@@ -7,6 +7,111 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ---
 
+## [0.4.0] — Unreleased
+
+Makes the framework fit to adopt. It now acts only where you adopted it,
+and its record says only what was observed. How work is dispatched does
+not change. A project adopted with an earlier version is moved over with
+`metaensemble migrate`, which snapshots the Ledger first and can be
+undone.
+
+### Upgrading
+
+1. `pip install --upgrade metaensemble`, then `metaensemble user-setup --layout=<the one you use>`. This regenerates the launcher and registers the hooks this version adds (`SessionEnd`, `SubagentStart`, `PostToolUseFailure`, and `SubagentHandback` under `PostToolUse`).
+2. In each project you adopted before: `metaensemble migrate --dry-run` to see what it would do, then `metaensemble migrate`. Until a project is migrated, nothing is recorded in it, and session start says so.
+3. `metaensemble doctor`. `C4` and `C14` list anything still waiting, and `C16` reports dispatch markers the earlier version left behind (`--fix` removes the dead ones).
+
+Version 0.3.0 cannot read a migrated Ledger. To go back, run `metaensemble migrate --rollback` in each project before reinstalling 0.3.0.
+
+### Changed
+
+Every change in behavior is listed here.
+
+**Where it writes**
+
+- **A project is a folder with an adoption record.** `adopt` and `init` write `<project>/.metaensemble/adoption.json`, and note the adoption in your own list at `~/.metaensemble/adopted-projects.json`. Before, the framework took whatever folder the session was in to be a project, and a `.metaensemble/state/` folder appeared wherever a session happened to run: in subfolders, in a workspace root, in the home directory.
+- **Every hook and command finds its project by one rule:** a project named in the dispatch prompt; else `METAENSEMBLE_STATE_DIR`; else the nearest adopted folder at or above the working directory (for a git worktree, the main checkout); else the nearest one at or above the folder the session started in. With none, no project state is created or changed. A session in a subfolder records into the project. A session in a folder nobody adopted records nothing.
+- **An adoption counts only if it was made on this machine.** A repository that ships its own `adoption.json` is not acted on until you run `metaensemble adopt` in it. Adopting is the decision to trust a folder's `.metaensemble/`, including the check commands in its `quality.yaml`.
+- **The launcher keeps the session's folder off Python's import path.** The earlier launcher used `python -m`, which looks in the current folder first, so a session started inside a folder holding a `metaensemble` package ran that copy and not the installed one.
+- **Dispatch markers are gone.** No marker is written under `~/.metaensemble/state/active-dispatches/`, and none is read. An Executor's file write is recognized by the runtime's agent id on the tool call and refused when it resolves outside the project. The main session's own writes are no longer restricted by that guard, and a leftover marker can no longer block another session.
+- **The direct-edit guard reads only what you typed.** It refuses a direct file edit while a typed `/dispatch` is being handled and no Run is in flight. It used to scan tool output as well, so reading a file that contained the command's text could trigger it.
+
+**What it records**
+
+- **A Run is written once, on evidence of how it ended,** and the row says which evidence: the dispatch's own result; a runtime-reported failure; a background agent's stop once the runtime no longer lists it; the runtime no longer listing it with no stop seen; the turn ending with no result; the session being seen to end; nothing observed for seven days; or `metaensemble reconcile`. The same record results whatever order the events are handled in.
+- **`SubagentStop` no longer writes the Run.** A stop is an attempt that another hook can block. It is stored, and the Run is written when the runtime stops listing the agent.
+- **A dispatch the session waits on is recorded when its result arrives.** On current Claude Code that result carries an agent id and its stop arrives first; 0.3.0 treated it as a background launch and never finalized it, so it was later swept up as `interrupted`.
+- **Age is no longer evidence.** The session-start sweep that closed any pending Run older than an hour as `interrupted` is removed. A Run with no evidence stays pending, is reported at session start, and is recorded as `unknown` after seven days (`lifecycle.unresolved_horizon_days` in `budgets.yaml`).
+- **New outcome `unknown`:** the Run ended and nothing showed how. `interrupted` now means only that the session was seen to end while the Run was running.
+- **Reported, runtime and verified are separate columns:** `reported_outcome` (what the agent said), `runtime_outcome` (what the runtime established), `verified_state` (what the deliverable check proved). An `ok` that no check backed is displayed as `ok (reported)` everywhere.
+- **A result finds its Run by `tool_use_id`,** never by "the newest pending Run of the session", which swapped the results of two dispatches in flight.
+- **Tokens and tool calls are counted once.** The dispatch result's own usage is used when present, else the agent's transcript counted once per message id and tool-use id. `tokens_source` says which. Counts used to come out two to five times too high.
+- **Files are attributed by the runtime's agent id.** A write the main session made is never attributed to a Run.
+- **Every Run's delivered report is saved** under `<report_root>/runs/<run_id>.md` when the Executor names no file of its own, and the Run points at it (`deliverable_ref` kind `report`). A report handed back through the hand-back tool is captured.
+- **A failed dispatch is recorded as failed,** with the runtime's error, through `PostToolUseFailure`.
+- **`metaensemble reconcile` records what is known:** a Run that was seen to stop is written from that; the rest are `unknown`, not `interrupted`.
+- **Each new row says who wrote it:** `writer_version`, `runtime_version`, `agent_id`, `session_id`, `end_evidence`, `end_exact`.
+- **`session summary` and `standup` say "Runs recorded",** show reported and verified successes apart, and list dispatches still pending. `perf` leaves Runs whose end was not observed out of its latency figures.
+
+**What it checks**
+
+- **The correctness axis is judged by pytest's exit status,** not by the wording of its summary line. A failing suite is never a pass; a run that did not complete blocks; no tests collected means the axis did not run.
+- **The coverage axis measures.** The suite runs under coverage.py in the same pass, so the figure belongs to this run.
+- **Each axis reports `passed`, `failed`, `not_run` or `disabled`,** and the summary names the axes that did not run. A check with nothing to say no longer reads as "clear" or "all tests pass".
+- **The check runs where the files are:** against the project root, with the project's own tools first. It used to look the files up from the hook's folder and could find nothing to check.
+- **It covers the files the Run touched** when the Manifest declares no deliverables, and records "not checked", with the reason, for a Run it did not check.
+
+**Continuity**
+
+- **A standing Executor is handed its history when it is dispatched again:** its recent Runs, how each ended and how far it was verified, and where each report is. The `SubagentStart` hook adds it through the runtime's own channel. A fresh Executor gets none.
+- **`relaunch` works from the recorded history** and a summary of the last report; `--full` includes the report texts.
+- **The consensus helper takes the majority to be the position most reviewers hold,** not the first reviewer's. Every other position is listed with its authors, and a tie is reported as a split.
+
+### Added
+
+- **`metaensemble migrate [project] [--dry-run | --rollback]`.** Reports first; snapshots the Ledger and proves the snapshot restores; brings the tables up to date and checks that every value is still there; writes the adoption record and an inventory of the Runs recorded so far; removes dead dispatch markers. Journaled, so an interrupted run is picked up where it stopped; if it cannot finish, the snapshot is put back. A second run changes nothing.
+- **`metaensemble backup` and `metaensemble restore`.** A snapshot goes through SQLite's backup interface, is compared with the Ledger table by table, and is restored in a scratch folder before it is reported as taken. A restore snapshots what it replaces and removes no pending Run.
+- **`metaensemble ledger export [-o FILE]`.** Every Run as JSON lines. Not a backup.
+- **`metaensemble doctor`: four checks.** `C14` lists state folders in places that never adopted the framework and projects waiting to be migrated, and changes nothing. `C15` checks the launcher. `C16` reports leftover dispatch markers. `C17` compares the runtime version recorded on your Runs with the tested one. `C2` names hook registrations this version adds that your settings lack, `C4` reports adoption, and the project checks answer for the project from any subfolder.
+- **`metaensemble projects` statuses:** adopted, needs adopt, needs migrate, stray state, not adopted.
+- **Read-only MCP server over the Ledger** (`metaensemble mcp-serve`, `metaensemble-mcp`; optional `[mcp]` extra): nine read-only tools and a `ledger://stats` resource. Run results carry the reported, runtime and verified fields, and outside a project the stats say why they are empty.
+- **`SessionEnd`, `SubagentStart` and `PostToolUseFailure` hooks.**
+
+### Removed
+
+- **The JSON-lines copy of the Ledger.** Earlier versions appended every Run to `state/runs.jsonl` and described it as a source the database could be rebuilt from. Nothing ever read it back. It is no longer written, `Ledger.replay_from_jsonl` is removed, and an existing file is left where it is. `metaensemble backup` is how the Ledger is protected.
+- **The one-hour session-start sweep and the dispatch markers,** as described above.
+
+### Fixed
+
+- State folders created in subfolders, parent folders and the home directory.
+- Dispatches whose contract was not found, and checks run against a folder where the files were not, because the project was taken from the session's current folder.
+- A dispatch the session waited on never being finalized on current Claude Code.
+- A background Run that was still going being recorded as `interrupted`.
+- A stop that another hook blocked being recorded as the end of the Run.
+- Two dispatches in flight receiving each other's results.
+- Token and tool counts doubled or worse.
+- The deliverable check reporting success when tests had failed or had not run.
+- A leftover marker from one session blocking file writes in another.
+- A stop handled before its launch was recorded losing the Run's report.
+- A result delivered twice being logged as an unmatched result.
+- The evaluation harness's `lint_clean` criterion changing its verdict with the linter's default rule set. It now names its rules (the ones ruff applied by default when the first calibration was graded), so a fixed workspace gets the same grade on every ruff release; a workspace with its own ruff configuration is judged by it. With ruff 0.17 the paginator fixture's untouched code failed the criterion.
+
+### Documentation
+
+- The README, architecture, glossary, user guide, deployment guide, performance contract, system card and security notes now describe what this version does. A Brief is described as what it is, an optional message format that nothing requires or records. Claims that the Ledger can be rebuilt from a second copy are removed.
+- The calibration figures are stated as measured on 0.3.0 and not re-run.
+- The system card lists what was observed on the runtime and what is handled from its documentation without having been observed live.
+- The security notes state that adopting a project means trusting its `.metaensemble/`, and that the deliverable check executes the project's test suite.
+
+### Compatibility
+
+- Tested on Claude Code 2.1.334. On another version the hooks still run; a Run whose events do not carry what the hooks read is recorded as `unknown`.
+- The `mcp` dependency is capped below 2: the 2.x line moved the API the server uses.
+- Ledger rows are read by the columns this version knows, so a Ledger a later version has added columns to stays readable.
+
+---
+
 ## [0.3.0] — 2026-07-04
 
 The calibration release: the quality-per-token wager is now a measured

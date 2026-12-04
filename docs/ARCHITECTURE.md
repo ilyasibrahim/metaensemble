@@ -19,17 +19,18 @@ Honesty up front: MetaEnsemble is **a layer of conventions, schemas, hooks, and 
 What MetaEnsemble actually is:
 
 - A **set of file conventions** that turn agent specs into versioned Roles, registry rows into addressable Executors, and reports into typed Deliverables.
-- A **set of schemas** (Manifest YAML, Brief JSON) that make handoffs validatable and re-searches unnecessary.
+- A **set of schemas** (Manifest YAML, and an optional Brief JSON format) that make handoffs validatable and point the receiver at what to read.
 - A **set of hooks** that fire on session start, every Task invocation, and session end — recording state, enforcing budgets, verifying deliverables.
-- A **state backend** (SQLite + JSONL mirror) that gives Executors durable identity across sessions.
+- A **state backend** (one SQLite database per adopted project) that gives Executors durable identity across sessions.
 - A **set of slash commands** that turn the patterns above into a single-command surface for the Principal.
 
 What MetaEnsemble is not:
 
 - It is not a literal service mesh. There are no concurrent processes gossiping over a network.
-- Executor identity is a row in the registry, not a live daemon. When you `/relaunch arch-7b3`, no process resumes; the agent runtime spawns a fresh agent with the prior Executor's last Brief and Deliverable summary loaded as context.
+- Executor identity is a row in the registry, not a live daemon. When you `/relaunch arch-7b3`, no process resumes; the agent runtime spawns a fresh agent with the prior Executor's recorded history and a summary of its last report loaded as context.
 - Multi-instance fan-out is N parallel Task invocations choreographed by the Coordinator and recorded in the Ledger as N rows sharing a Task ID. It is not literal multithreading.
-- Briefs are not transported over a wire in the network sense. They are JSON payloads passed between Task invocations through context.
+- A Brief is not transported over a wire in the network sense. It is an optional JSON payload passed between Task invocations through context, and nothing records it.
+- It is not active outside a project that adopted it. The hooks are registered once per machine, and in a folder with no adoption record above it they do nothing.
 
 The architecture is real. The runtime backing it is single-shot agent invocations made coherent through state, schemas, and hooks. This is how it can ship today on existing primitives.
 
@@ -54,30 +55,30 @@ The architecture is real. The runtime backing it is single-shot agent invocation
 ┌──────────────────────▼────────────────────────────┐
 │  Contract Layer                                   │
 │  • Manifest YAML (handoff)                        │
-│  • Brief JSON (wire)                              │
+│  • Brief JSON (optional wire format)              │
 │  • Deliverable Markdown (human output)            │
-│  • Schema validation enforced at hooks            │
+│  • Manifest validation enforced at hooks          │
 └──────────────────────┬────────────────────────────┘
                        │
 ┌──────────────────────▼────────────────────────────┐
 │  Execution Layer                                  │
 │  • Executors (Tasks invoked under Role specs)     │
 │  • Per-Executor model tiering                     │
-│  • Output style: wire (Brief) vs deliverable      │
+│  • Output style: deliverable, or wire (Brief)     │
 └──────────────────────┬────────────────────────────┘
                        │
 ┌──────────────────────▼────────────────────────────┐
 │  State Layer                                      │
-│  • SQLite (live, queryable)                       │
-│  • JSONL (append-only, replayable)                │
+│  • SQLite Ledger (append-only, queryable)         │
+│  • Saved reports, one per Run                     │
 │  • Roles directory (declarative specs)            │
 └──────────────────────┬────────────────────────────┘
                        │
 ┌──────────────────────▼────────────────────────────┐
 │  Lifecycle Layer                                  │
-│  • SessionStart hook                              │
+│  • SessionStart / SessionEnd hooks                │
 │  • PreToolUse / PostToolUse hooks                 │
-│  • SubagentStop hook                              │
+│  • SubagentStart / SubagentStop hooks             │
 │  • Stop hook                                      │
 └───────────────────────────────────────────────────┘
 ```
@@ -102,13 +103,46 @@ MetaEnsemble follows the standard overlay pattern (Kubernetes Kustomize, dbt pro
 
 ### Adoption
 
-A single command turns any project into an MetaEnsemble consumer:
+A project becomes a MetaEnsemble consumer when it is adopted:
 
 ```
-metaensemble init   # creates .metaensemble/ with Ledger, manifests dir, and budget config
+metaensemble adopt   # inspects the project, applies the install decisions, writes the adoption record
+metaensemble init    # the bare version: project state and the adoption record, no inspection
 ```
 
-The `--pack` option (`--pack ml`, `--pack web`, `--pack data`) follows the `dbt init` / `cargo new --lib` model of opinionated starter-pack overlays. Starter packs are reserved for a future release; `metaensemble init` without a pack flag is the default bootstrap.
+Adoption writes `<project>/.metaensemble/adoption.json`. That record, and nothing else, is what makes a folder a project. A `state/` folder alone does not, and the home directory and the filesystem root can never be adopted. `metaensemble unadopt` removes the record.
+
+The record counts only if it was made on this machine. Adopting also notes the adoption in the user's own list, `~/.metaensemble/adopted-projects.json`, and a record that is not on that list is not acted on. A folder cannot adopt itself: a cloned repository that committed its `.metaensemble/`, or a project copied from another machine, stays inert until the user runs `metaensemble adopt` in it. This matters because adopting is a decision to trust the folder's `.metaensemble/`, whose `quality.yaml` can name commands the deliverable check will run.
+
+The hooks are registered once per machine, so they fire in every session. Each hook and each command finds its project by one rule, in this order:
+
+1. A project named in the dispatch prompt (`[project: /abs/path]`), if that folder is adopted.
+2. A state directory named in `METAENSEMBLE_STATE_DIR`: an operator setting for tests and custom deployments, used as given.
+3. The nearest adopted folder at or above the working directory. For a linked git worktree, whose `.metaensemble/` is ignored by git and so absent, the main checkout is tried.
+4. The nearest adopted folder at or above the folder the session started in (`CLAUDE_PROJECT_DIR`).
+5. None. The hook answers "continue" and creates or changes no project state.
+
+The runtime gives a hook two folders, and both are used on purpose. The working directory moves when a shell command changes directory; the folder the session started in does not. Looking at the working directory first lets a session that moves into another adopted project work there. Falling back to the starting folder means a session that wanders into a folder nobody adopted still records where it began.
+
+What follows from the rule:
+
+| The session is in | What happens |
+|---|---|
+| The adopted root | Recorded in the project. |
+| A subfolder of an adopted project | Recorded in the project. Nothing is created in the subfolder. |
+| A folder above several adopted projects | Nothing is recorded, unless the dispatch names its project. |
+| A git worktree of an adopted project | Recorded in the main checkout's project. |
+| A project nested inside another | Recorded in the nearest one. |
+| A folder with no adopted folder above it | Nothing is recorded and nothing is created. Plan-usage telemetry under `~/.metaensemble/` is the only thing written. |
+| A folder with a state folder and no adoption record | The same: it is not a project. `metaensemble doctor` reports it. |
+| A folder whose adoption record was not made on this machine | The same, and the session start says so. `metaensemble adopt` there makes this machine recognize it. |
+| A project adopted with a version before 0.4.0 | Nothing is recorded until `metaensemble migrate` is run there. The session start says so. |
+
+A dispatched Executor may write only inside its project: a file write that carries the runtime's agent id and resolves outside the project root is refused. Two places outside the root are allowed, because a file there is not a change to any project: scratch files under the system's temporary directories (unless the project itself lives there), and the runtime's own state for this project under `~/.claude/projects/`. The main session's own writes are not restricted by this guard.
+
+The runner that starts every hook keeps the session's folder off Python's import path, so the installed version runs wherever the session is, including inside a folder that holds a `metaensemble` package of its own.
+
+The `--pack` option of `init` (`--pack ml`, `--pack web`, `--pack data`) follows the `dbt init` / `cargo new --lib` model of opinionated starter-pack overlays. Starter packs are reserved for a future release.
 
 ### Hard rule
 
@@ -120,7 +154,7 @@ This is the rule that prevents Core from drifting toward any one project's needs
 
 ## 5. Data model
 
-State lives in `.metaensemble/state/department.db` (SQLite) with mirror writes to `.metaensemble/state/runs.jsonl` (append-only).
+State lives in `.metaensemble/state/department.db`, a SQLite database in write-ahead-log mode. It is the only store.
 
 ```sql
 -- Roles: declarative specs, one row per spec file in roles/
@@ -153,12 +187,13 @@ CREATE TABLE tasks (
   created_ts     TEXT NOT NULL
 );
 
--- Runs: append-only execution log
--- The schema below is the post-003 shape (after migrations 001 + 002 + 003).
--- Older Ledgers migrate forward at `Ledger.initialize()` time: 002 rebuilds
--- the table via SQLite's create-copy-drop-rename pattern to extend the
--- `outcome` CHECK constraint, and 003 adds provenance + token-economics
--- columns via additive `ALTER TABLE ADD COLUMN`. See PERFORMANCE.md R2.
+-- Runs: append-only execution log. A row is inserted once and never updated.
+-- The schema below is the current shape (after migrations 001 to 004).
+-- 002 and 004 rebuild the table via SQLite's create-copy-drop-rename pattern
+-- to extend the `outcome` CHECK constraint, copying every column by name;
+-- 003 and 004 add columns via additive `ALTER TABLE ADD COLUMN`. A project
+-- adopted with a version before 0.4.0 is brought here by `metaensemble
+-- migrate`, which snapshots the Ledger first. See PERFORMANCE.md R2.
 CREATE TABLE runs (
   -- 001 columns
   run_id           TEXT PRIMARY KEY,    -- UUIDv7
@@ -172,13 +207,14 @@ CREATE TABLE runs (
   started_ts       TEXT NOT NULL,
   ended_ts         TEXT NOT NULL,
   outcome          TEXT NOT NULL,       -- ok | failed | partial | interrupted | budget_exceeded
+                                        -- | recording_failed | unknown
   brief_in_path    TEXT,
   brief_out_path   TEXT,
   deliverable_path TEXT,
 
   -- 001 backfill (added via ALTER TABLE on legacy DBs)
-  failure_reason         TEXT,          -- short label; see §8 for the categorical set
-                                        -- plus free-form strings from reconciliation
+  failure_reason         TEXT,          -- short label; see §8 for the categorical set,
+                                        -- or a sentence saying what was not observed
   quality_state          TEXT,          -- auto | notify | block | NULL when gate did not run
   quality_findings_json  TEXT,          -- compact JSON: {axes: [{name, state, findings, raw}, ...]}
 
@@ -187,26 +223,41 @@ CREATE TABLE runs (
                                         -- (may differ from `model` when transcript walking sees a fallback)
   deliverable_ref_json   TEXT,          -- structured deliverable reference; see metaensemble/lib/recording.py.
                                         -- Replaces the strict path-only `deliverable_path` contract.
-                                        -- Shapes: {kind:"path",value,inferred} | {kind:"summary",value,len} | {kind:"hash",value}
+                                        -- Shapes: {kind:"path",value,inferred} | {kind:"report",value,len}
+                                        --       | {kind:"summary",value,len} | {kind:"hash",value}
   files_touched_json     TEXT,          -- JSON array of file paths the subagent wrote/edited,
-                                        -- sourced from transcript walking or the file_event hook
+                                        -- attributed by the runtime's agent id
   tool_use_json          TEXT,          -- JSON array of {name, count, input_tokens?} per tool
-                                        -- the subagent invoked, sourced from transcript walking
+                                        -- the subagent invoked, counted once per tool-use id
   review_findings_json   TEXT,          -- JSON aggregating quality-gate findings and any
                                         -- peer-review Executor verdicts on this Run
   cache_read_tokens      INTEGER NOT NULL DEFAULT 0,    -- Anthropic prompt-cache read tokens
   cache_create_tokens    INTEGER NOT NULL DEFAULT 0,    -- Anthropic prompt-cache creation tokens
-  orchestration_tokens   INTEGER NOT NULL DEFAULT 0     -- tokens attributable to MetaEnsemble
-                                                        -- orchestration (manifest, brief, hooks),
-                                                        -- separate from Executor output
+  orchestration_tokens   INTEGER NOT NULL DEFAULT 0,    -- reserved; no hook writes it yet
+
+  -- 004: what was reported, what the runtime established, what was verified
+  reported_outcome       TEXT,          -- ok | partial | failed, read from the delivered report
+  runtime_outcome        TEXT,          -- completed | failed | ended_unobserved | unknown
+  verified_state         TEXT,          -- verified | failed | partial | not_run
+  end_evidence           TEXT,          -- which observation closed the Run (§8.1)
+  end_exact              INTEGER,       -- 1: ended_ts is the observed end; 0: "ended by", an upper bound
+  tokens_source          TEXT,          -- result | transcript | estimate
+  writer_version         TEXT,          -- framework version that wrote the row
+  runtime_version        TEXT,          -- runtime version that produced the Run
+  agent_id               TEXT,          -- the runtime's id for the subagent
+  session_id             TEXT           -- the session that dispatched it
 );
 ```
 
-JSONL mirror schema mirrors the `runs` table one record per line. SQLite is the live view; JSONL is the source of truth for replay if the database is lost or migrated. The mirror carries every column the SQLite row carries, including the 003 additions, so a replay rebuilds the full provenance.
+Three answers are kept apart on every row written from 0.4.0 on. `reported_outcome` is what the agent said about its own work. `runtime_outcome` is what the runtime established. `verified_state` is what the quality gate proved. `outcome` remains the headline: it is `ok` only when the runtime delivered a result and the report claims success, and an `ok` that no check backed is displayed as `ok (reported)`. Rows written by earlier versions have NULL in the 004 columns; that is how they are told apart, and `metaensemble migrate` lists them in `legacy-runs.json` with the cautions that apply.
+
+There is one store. Versions before 0.4.0 also appended each Run to `state/runs.jsonl` and described it as a source for rebuilding the database. Nothing read that file back, so it is no longer written. Protecting the Ledger is a separate, explicit act: `metaensemble backup` takes a snapshot through SQLite's backup interface (a plain copy of the main file can miss committed Runs that are still in the write-ahead log), compares it with the Ledger table by table, and restores it into a scratch folder before reporting it as taken. `metaensemble restore` puts a snapshot back after snapshotting what is there. `metaensemble ledger export` writes the Runs as JSON lines for reading elsewhere; it holds Runs only and is not a backup.
 
 ---
 
-## 6. Wire format: Brief
+## 6. Wire format: Brief (optional)
+
+A Brief is a terse JSON format for output that another Executor will consume. It is a convention the Coordinator can ask for, not a mechanism the hooks enforce: handoffs that must hold are carried by the Manifest (§7), which is validated before the dispatch runs.
 
 ```json
 {
@@ -231,9 +282,9 @@ JSONL mirror schema mirrors the `runs` table one record per line. SQLite is the 
 }
 ```
 
-Validation: the schema at `schemas/brief.schema.json` is shipped and `metaensemble/lib/manifest.py:validate_brief()` will check a Brief dict against it; in v0.1 this is a Coordinator-driven validator (the protocol skill calls it when composing or receiving a Brief) rather than a hook-enforced gate. The Brief is in-prompt JSON between Agent/Task invocations; the runtime offers no hook point at which to intercept the prompt itself, so the validator runs at the Coordinator layer instead. v0.2 will move validation into a dedicated pre-emit hook when the runtime exposes one.
+Validation: the schema at `schemas/brief.schema.json` is shipped and `metaensemble/lib/manifest.py:validate_brief()` checks a Brief dict against it. Nothing calls it automatically. The Brief is in-prompt JSON between Agent/Task invocations and the runtime offers no hook point at which to intercept the prompt itself, so a Brief is validated only when the Coordinator, or a script, chooses to.
 
-Persistence: Briefs live in the dispatch prompt context, not on disk. The `runs.brief_in_path` / `runs.brief_out_path` columns and the `<project>/.metaensemble/briefs/` directory exist as forward-compatibility; both are unused in v0.1. The `runs.jsonl` mirror records `brief_in_path: null` for v0.1 Runs.
+Persistence: Briefs live in the dispatch prompt context, not on disk. No hook writes the `runs.brief_in_path` / `runs.brief_out_path` columns, and the `<project>/.metaensemble/briefs/` directory is created empty. `/relaunch` shows a Brief when a Run recorded one and otherwise works from the Run history and the saved reports (§14).
 
 Versioning: the `"v"` field is canonical. Future changes to the Brief schema bump the version; readers refuse unknown versions rather than guess.
 
@@ -284,37 +335,55 @@ YAML for human readability and git diff-friendliness; JSON Schema validation for
 
 ## 8. Lifecycle (hooks)
 
-Hooks live in `metaensemble/hooks/`. Each is a Python script with no model calls.
+Hooks live in `metaensemble/hooks/`. Each is a Python script with no model calls. Every hook first finds the adopted project it is acting for (§4). With none, it answers "continue" and writes no project state.
 
 | Event | Hook | Behavior |
 |---|---|---|
-| SessionStart | `session_start.py` | Load Registry summary into Coordinator context. Inject 5-hour window status. |
-| PreToolUse (Task / Agent) | `pre_task.py` | Resolve target Manifest. Validate against schema. Run cost gate (see §9). A BLOCK rides the runtime's native permission surface — `hookSpecificOutput.permissionDecision: "deny"` with the full decision surface as `permissionDecisionReason`, plus the legacy `decision: "block"` / `reason` pair for older runtimes — so the Coordinator receives the four structured options inline as a proper denial instead of a generic hook error. On NOTIFY *or* BLOCK the same options are also persisted to `state/notifies/<session>-<ts>.json` or `state/blocks/<session>-<ts>.json` as the machine-readable record. |
-| PreToolUse (Write / Edit / MultiEdit / NotebookEdit) | `file_event.py` | Enforce the active project boundary before a dispatched file edit runs; edits outside the installed project root are blocked with a recovery message. If the current transcript is a raw or expanded `/dispatch` command but no Task/Agent Run is active, direct file edits are blocked so the Coordinator must spawn an Executor and produce a Ledger row. |
-| PostToolUse (Task / Agent) | `post_task.py` | For a **synchronous** dispatch, complete the Run record from the sidecar and append it to SQLite + JSONL with classified outcome (`ok` / `failed` / `partial`) and, when failed, a `failure_reason` label. The label is one of the categorical values `metaensemble/lib/recording.py:classify_failure_reason` emits (`cost_gate_block` / `manifest_invalid` / `timeout` / `exception` / `other`); the same column also carries free-form strings written by the reconcile module on `interrupted` / `budget_exceeded` outcomes (see §8.1). Run the deliverable check (see §10) on successful Runs whose Manifest declared deliverables — built-in Python runners for `.py` paths, configured `axis_commands` for the rest; persist `quality_state` and `quality_findings_json` on the Run row, and (when transcript walking succeeded) the 003 provenance columns `requested_model_tier`, `model_source`, `deliverable_ref_json`, `files_touched_json`, `tool_use_json`, `review_findings_json`, `cache_read_tokens`, `cache_create_tokens`. Update Executor `last_seen_ts`. For a **background** dispatch (the Agent tool returns a launch stub carrying a runtime `agentId` before the subagent runs), reconcile the stub to the sidecar by `tool_use_id`, record an `agentId`-keyed active-dispatch marker so the subagent's writes stay authorized, and **defer** finalization to `SubagentStop`. |
-| PostToolUse (Write / Edit / MultiEdit / NotebookEdit) | `file_event.py` | Record successful file-tool events so the enclosing Run can persist `files_touched_json` and `tool_use_json`. |
+| SessionStart | `session_start.py` | Load the Registry summary into Coordinator context and inject the 5-hour window status. Write the pending Runs of *other* sessions that were seen to stop, leave the rest pending, and say how many are unresolved. Outside a project: plan telemetry only, plus one line when the folder was adopted by an earlier version. |
+| PreToolUse (Task / Agent) | `pre_task.py` | Resolve the target Manifest. Validate it against the schema. Run the cost gate (see §9). A BLOCK rides the runtime's native permission surface — `hookSpecificOutput.permissionDecision: "deny"` with the full decision surface as `permissionDecisionReason`, plus the legacy `decision: "block"` / `reason` pair for older runtimes — so the Coordinator receives the four structured options inline as a proper denial instead of a generic hook error. On NOTIFY *or* BLOCK the same options are also persisted to `state/notifies/<session>-<ts>.json` or `state/blocks/<session>-<ts>.json` as the machine-readable record. On a dispatch that proceeds, write the pending record `state/pending/<run_id>.json`. |
+| PreToolUse (Write / Edit / MultiEdit / NotebookEdit) | `file_event.py` | A write that carries the runtime's agent id was made by a dispatched Executor: if it resolves outside the project root it is refused with a recovery message. A write without one was made by the main session and is not restricted, with one exception: while a typed `/dispatch` command is being handled and no Run is in flight, direct file edits are refused so that the Coordinator spawns an Executor and produces a Ledger row. Only text the Principal typed counts as a command; tool output that happens to contain the same words does not. |
+| PostToolUse (Task / Agent) | `post_task.py` | A **background launch** (`status: async_launched`) only tells the hook the runtime's id for the subagent: it is tied to the pending record and nothing is written. **Any other result** is the delivered outcome of a dispatch the session waited on, and the Run is written now (§8.1). The result finds its Run by `tool_use_id`, never by "the newest pending Run of the session". |
+| PostToolUseFailure (Task / Agent) | `post_task.py` | A dispatch that fails never reaches PostToolUse. Its Run is written as failed, with the runtime's error as the evidence. |
+| PostToolUse (SubagentHandback) | `post_task.py` | A subagent can deliver its report through the hand-back tool instead of its last message. The report is stored on the pending record of the subagent that made the call. |
+| PostToolUse (Write / Edit / MultiEdit / NotebookEdit) | `file_event.py` | Record the file event under the agent id that made it, so the Run can persist `files_touched_json` and `tool_use_json`. A main-session write is never attributed to a Run. |
 | PostToolUse (Write) | `deliverable_sync.py` | If a Deliverable was written under the project's report root (the `report_root` in `install-decisions.yaml`; `.metaensemble/reports/` for greenfield projects, an existing convention such as `.claude/reports/` otherwise), register its path in the deliverables index. |
-| SubagentStop | `subagent_stop.py` | Finalize a **background** dispatched Run, correlated strictly by `agentId` so concurrent / fan-out dispatches in one session finalize independently. Uses the subagent's own transcript and final message to write the same Run record `post_task.py` would for a synchronous dispatch (shared `finalize_pending`). No-ops when no `agentId`-keyed active dispatch matches (already finalized, or a synchronous runtime finalized in PostToolUse). Never blocks. |
-| Stop | `session_summary.py` | Render session digest: Executors active, Runs completed, outputs recorded, window % consumed. |
+| SubagentStart | `subagent_start.py` | Hand a standing Executor a short history of its own Runs, through the runtime's channel for adding context to a subagent (§14). A fresh Executor gets none. |
+| SubagentStop | `subagent_stop.py` | A stop is a stop *attempt*: another hook can block it, and the subagent then carries on. So nothing is written to the Ledger here. The hook stores what it saw on the pending record of a background Run: when, the last message, the subagent's transcript, and the gate's result (§10). A later stop overwrites it. Never blocks. |
+| Stop | `session_summary.py` | For each background Run of this session: if the runtime still lists the agent as running, leave it; if not, write it (§8.1). Render the session digest: Executors active, Runs recorded, outputs, window % consumed. |
+| SessionEnd | `session_end.py` | The session was seen to end, so every Run it still has pending is over. Write each one. A session that is only cleared or resumed is not taken as an end. |
 
 Hooks register for both `Task` and `Agent` matchers. The agent runtime's subagent-dispatch tool has been called both names across versions; matching both ensures hooks fire regardless of which name the current runtime uses. The hook scripts accept either `tool_name` value.
 
-Every hook is fast, idempotent, and errors are logged to `.metaensemble/hooks/log.jsonl` for debugging.
+Every hook is fast, idempotent, and errors are logged to the project's `.metaensemble/hooks/log.jsonl` for debugging (to `~/.metaensemble/hooks/log.jsonl` when no project is in play).
 
-### 8.1 Reconciliation — closing Runs the hooks could not finish
+The order and the fields these hooks rely on were observed on Claude Code 2.1.334. For a dispatch the session waits on, the runtime sends PreToolUse, SubagentStart, SubagentStop, then PostToolUse with the completed result. For a background dispatch it sends PreToolUse, PostToolUse with the launch, SubagentStart, the parent's Stop with the agent still listed in `background_tasks`, SubagentStop, and a later Stop with the agent no longer listed. On a runtime that sends no `status` on an Agent result, the result is treated as delivered and the Run is written at PostToolUse. On one that sends no agent id on a subagent's tool calls, files are not attributed. Nothing is guessed.
 
-The PreToolUse hook stamps a sidecar at `<state>/pending/<run_id>.json` before the runtime spawns the Task; PostToolUse reads it back, writes the Run, and deletes the sidecar. Some terminations skip PostToolUse: a `kill -9` of the runtime process, a budget-exhaustion exit from `claude --max-budget-usd`, an out-of-memory crash. The sidecar is stranded; the Ledger would be silent on work that actually consumed tokens.
+### 8.1 Recording a Run — on evidence, once
 
-`metaensemble/lib/reconcile.py` closes the gap in two layers:
+The PreToolUse hook writes a pending record before the runtime spawns the Task. Later events add what they observe to it: the runtime's agent id, a stop attempt, a handed-back report, the gate's result. The Run is written to the Ledger exactly once, by `metaensemble/lib/lifecycle.py`, when one of these is observed, and the row's `end_evidence` says which:
 
-- **Layer 1 — Stop hook.** `session_summary.py` reconciles every sidecar whose `session_id` matches the ending session. Catches Ctrl-C and graceful exits where Stop still fires. A still-in-flight **background** dispatch is skipped here (its `agentId`-keyed active marker is live): it outlives the parent turn and `SubagentStop` finalizes it, often after this Stop hook — sweeping it would record a bogus "session ended" Run.
-- **Layer 2 — on-demand / on session-start sweep.** `metaensemble reconcile [--older-than-minutes N] [--dry-run]` walks sidecars older than the threshold (default 0 — every sidecar) regardless of session and writes a failed Run per stranded sidecar. The session-start hook calls Layer 2 with a 1-hour threshold so abandoned sidecars from prior sessions are cleaned up at the start of every fresh session.
+| `end_evidence` | What was observed | `outcome` | `ended_ts` |
+|---|---|---|---|
+| `tool_result` | The dispatch's own result arrived. | From the delivered report: `ok`, `partial` or `failed`. `unknown` if it delivered none. | The observed end. |
+| `tool_failure` | The runtime reported the dispatch failed. | `failed` | The observed end. |
+| `subagent_stop` | A background agent was seen to stop, and the runtime no longer lists it (or its session ended). | From the delivered report. | The time of the stop. |
+| `not_listed` | The runtime no longer lists a background agent, and no stop was seen. | `unknown` | "Ended by": now. |
+| `turn_ended` | The turn ended and a dispatch the session waited on never returned. | `unknown` | "Ended by": now. |
+| `session_end` | The session was seen to end with the Run still running. | `interrupted` | "Ended by": now. |
+| `horizon` | Another session's Run, with nothing observed for seven days. | `unknown` | "Ended by": now. |
+| `operator` | A person ran `metaensemble reconcile`. | `unknown` | "Ended by": now. |
 
-The reconciled Run row uses `outcome="interrupted"` by default and `outcome="budget_exceeded"` when the parent transcript can be parsed for a budget-kill marker. The `failure_reason` is a free-form string distinguishing the two layers: `"session ended before PostToolUse"` for Layer 1, `"stale sidecar reconciled by metaensemble"` for Layer 2. This is the only path that writes free-form `failure_reason` values; the categorical set in §8 still applies to live PostToolUse failures.
+`end_exact` is 1 where `ended_ts` is the observed end and 0 where it is an upper bound. An `unknown`, `interrupted` or `not_listed` Run is refined to `budget_exceeded` when the parent transcript holds a budget-kill marker, and to `recording_failed` when the hook log shows that writing its result failed.
 
-Recording is idempotent by `run_id`. `append_run` inserts under `ON CONFLICT(run_id) DO NOTHING` and mirrors to JSONL only on a real insert, and reconcile skips any sidecar whose `run_id` is already recorded (cleaning up its residue without re-inserting). So a background dispatch finalized by `SubagentStop` and then swept by a later reconcile — or any double-finalize — records exactly one Run and never raises on the primary key.
+Three rules follow from writing on evidence:
 
-A sidecar the reconciler cannot record — the Ledger insert raises, for example a foreign-key failure against pruned parent rows — is moved to `<state>/pending/quarantine/<run_id>.json` rather than retried on every future session start. The hook log records `reconcile-sidecar-quarantined` with the destination path (`reconcile-sidecar-failed` appears only when the quarantine move itself fails), and `_iter_pending` never descends into the quarantine directory, so one poisoned sidecar can neither take down a reconcile pass nor generate a permanent error-log drip.
+- **Age is not evidence.** A pending Run is never closed because time has passed, short of the horizon (seven days by default; `lifecycle.unresolved_horizon_days` in `budgets.yaml`). A background agent can run for hours, and another session's Run may still be going.
+- **A stop is not the end.** It is stored, and the Run is written when the runtime stops listing the agent. A blocked stop therefore needs no special case: the later stop overwrites the earlier one, and the Run is written once, with the final report.
+- **The same record whatever the order.** Writing is keyed by `run_id` and `append_run` inserts under `ON CONFLICT(run_id) DO NOTHING`. An event handled twice, or after the Run is written, changes nothing. A stop handled before the launch that ties its agent to the Run is held and attached when the launch is recorded.
+
+A pending record the Ledger refuses — the insert raises, for example on a reference to a row that no longer exists — is moved to `<state>/pending/quarantine/<run_id>.json` rather than retried at every hook. The hook log records `pending-run-quarantined` with the destination path, and nothing scans the quarantine directory, so one bad record can neither fail every later hook nor generate a permanent error-log drip.
+
+`metaensemble reconcile [--older-than-minutes N] [--dry-run]` is for the Runs that will never produce evidence: a runtime crash, a `kill -9`. It is a person saying the pending Runs are over. A Run that was seen to stop is written from that observation; the rest are recorded as `unknown`, because the operator knows they ended and not how.
 
 ### Runtime rate-limit feed (statusline integration)
 
@@ -395,34 +464,49 @@ Override capability — bypassing the gate for genuinely urgent work and logging
 
 ## 10. Deliverable check — output evaluation after a Run
 
-The cost gate addresses the dimension of consequence — what is *about* to happen. The deliverable check addresses the dimension of output — what has *just* happened for successful Runs whose Manifest declares deliverables. Python deliverables are checked by the built-in runners below; non-Python deliverables run the same five axes through project-configured commands (`axis_commands` in `quality.yaml` — e.g. `npm test` as the correctness command), each reported under a distinct `<axis>:cmd` name, with unconfigured axes skipping rather than inventing confidence. A run with no `.py` deliverables and no configured commands is not evaluated at all, so the check stays opt-in rather than a universal quality judge. Both gates share the same three-state grammar (AUTO / NOTIFY / BLOCK), the worst-of-axes aggregation, and the structured-options Principal surface. The gates run at different moments because the data they need lands at different moments: cost is a property of the intended Run and is knowable PreToolUse; deliverable quality signals are only knowable PostToolUse.
+The cost gate addresses the dimension of consequence — what is *about* to happen. The deliverable check addresses the dimension of output — what has *just* happened, for a Run that finished with a reported success. The files checked are the Manifest's expected deliverables when it declares any, otherwise the files the Run touched. Python files are checked by the built-in runners below; other files run the same five axes through project-configured commands (`axis_commands` in `quality.yaml` — e.g. `npm test` as the correctness command), each reported under a distinct `<axis>:cmd` name. An axis with nothing to check or no tool to check it with is reported as not run, never as a pass. A Run that produced no files has nothing to check, and its record says so. Both gates share the same three-state grammar (AUTO / NOTIFY / BLOCK), the worst-of-axes aggregation, and the structured-options Principal surface. The gates run at different moments because the data they need lands at different moments: cost is a property of the intended Run and is knowable before the dispatch; deliverable quality signals are only knowable once the Run has finished.
 
 ### Five axes
 
 | Axis | Tool | AUTO | NOTIFY | BLOCK |
 |---|---|---|---|---|
-| Correctness | pytest exit code | tests pass | 1 failure | 3+ failures |
+| Correctness | pytest, judged by its exit status | exit 0, at least one test | 1–2 failures | 3+ failures, or the run did not complete (collection error, internal error) |
 | Security | bandit (+ optional pip-audit) | zero medium+ | 1+ medium | 1+ high or critical |
 | Maintainability | ruff issue count (SonarQube A/B/C/D/E mapping) | A or B (0–5) | C (6–15) | D or E (16+) |
 | Complexity | radon McCabe per function | < 10 | 10–15 | > 15 |
-| Coverage | coverage.py absolute line floor (v0.1) / delta baseline (v0.2) | ≥ 80% and not dropping | drop < 5pp | drop ≥ 5pp or absolute < 80% |
+| Coverage | coverage.py absolute line floor | ≥ 85% | 80% to under 85% | under 80% |
 
-Final state is the worst of the axes that actually ran (`worst_state` in `metaensemble/lib/quality_gate.py`). The mapping anchors to industry sources: Snyk's medium-severity PR-check default, SonarQube's SQALE issue-count grades, McCabe's stable 10-and-15 thresholds since 1976, NISTIR 8397's 80% coverage floor. Missing tools and absent coverage data produce skipped axes rather than synthetic confidence.
+Final state is the worst of the axes that actually ran (`worst_state` in `metaensemble/lib/quality_gate.py`). The mapping anchors to industry sources: Snyk's medium-severity PR-check default, SonarQube's SQALE issue-count grades, McCabe's stable 10-and-15 thresholds since 1976, NISTIR 8397's 80% coverage floor.
+
+Two details keep the verdict tied to what happened. The correctness axis reads pytest's exit status, not the wording of its summary: 0 with at least one test is a pass, 1 is a failure however few, 2 to 4 mean the run did not complete, and 5 (no tests collected) means the axis did not run. The coverage axis measures: the test suite runs under coverage.py in the same pass, so the figure belongs to this run; without that, the project's own `.coverage` file is used and the finding says so; with neither, the axis did not run.
+
+### What each axis reports
+
+Each axis carries one of four statuses, stored with the findings:
+
+| Status | Meaning |
+|---|---|
+| `passed` | The axis ran and found nothing above its threshold. |
+| `failed` | The axis ran and found something. Its state is NOTIFY or BLOCK. |
+| `not_run` | The tool is not installed, there was no file for it to check, it timed out, or it produced no usable result. The reason is recorded. |
+| `disabled` | Turned off in `quality.yaml`. |
+
+The Run's `verified_state` follows from the statuses: `verified` only when every enabled axis ran and passed; `failed` when an axis ran and did not pass; `partial` when nothing failed and some axes did not run; `not_run` when none ran. The summary names the axes that did not run. A gate with nothing to say never reads as "clear".
 
 ### Hook contract
 
-The gate runs in the PostToolUse hook on the Task / Agent tool:
+The gate runs once per finished Run, at the moment the Run's output is known: in the SubagentStop hook for a background agent (in the agent's own time, so the result is ready when the Run is written), and when the result arrives for a dispatch the session waited on. It does not run at SessionEnd, where the runtime allows very little time; a Run written there without a stored result is recorded as not checked, with that reason.
 
-1. Read the Manifest's `expected_deliverables`; if none are `.py`, the gate skips and returns AUTO.
+1. Take the Manifest's `expected_deliverables`, or the files the Run touched when it declares none. Resolve them against the project root, and run every tool there.
 2. Load `<project>/.metaensemble/quality.yaml` over `~/.metaensemble/quality.yaml` over `_DEFAULT_QUALITY` in `metaensemble/lib/config.py`.
-3. For each enabled axis, invoke its runner (`metaensemble/lib/quality_runners.py`). Each runner returns a `QualityAxis` with state, findings, and a raw metric, or `None` when the underlying tool is absent (gate degrades to a partial check).
-4. Aggregate with `worst_state`; build a `QualityGateDecision` carrying axes, the four-option Principal surface (when state ≠ AUTO), and the one-paragraph English summary.
-5. Persist `quality_state` and `quality_findings_json` on the Run row in the Ledger.
+3. For each axis, invoke its runner (`metaensemble/lib/quality_runners.py`). Each runner returns a `QualityAxis` with a state, a status, findings, and a raw metric. Tools are looked up in the project's own virtual environment first.
+4. Aggregate with `worst_state`; build a `QualityGateDecision` carrying the axes, the `verified_state`, the four-option Principal surface (when state ≠ AUTO), and the one-paragraph English summary.
+5. Persist `quality_state`, `quality_findings_json` and `verified_state` on the Run row in the Ledger.
 6. On NOTIFY or BLOCK, surface the summary to the Coordinator via `systemMessage`.
 
 ### Tool installation
 
-Runners are declared in `pyproject.toml` under `[project.optional-dependencies] quality = [...]`. Install with `pip install -e ".[quality]"`. The five tools (bandit, ruff, radon, coverage, pip-audit) are independent; missing tools produce a partial check rather than failing closed.
+Runners are declared in `pyproject.toml` under `[project.optional-dependencies] quality = [...]`. Install with `pip install "metaensemble[quality]"`. The five tools (bandit, ruff, radon, coverage, pip-audit) are independent; a missing tool leaves its axis `not_run` and the Run `partial` at best, rather than failing closed or passing silently.
 
 ### Principal-facing surface
 
@@ -443,7 +527,7 @@ Options:
 
 NOTIFY uses the same shape with `Default: proceed`. BLOCK uses `Default: paused`. The Coordinator surfaces the options without inventing new ones, the same discipline the cost gate enforces.
 
-### Why PostToolUse
+### Why after the Run
 
 The cost gate fires before dispatch because cost is a property of the *intended* Run. Quality is a property of what was actually produced, so it must fire after the Deliverable lands. The asymmetry shows in the failure mode: a cost-gate block prevents a Run that would have happened; a quality-gate block does not undo the Run — it surfaces options for what to do with the Deliverable that already exists.
 
@@ -462,13 +546,15 @@ MetaEnsemble does not invent runtime primitives. It composes existing ones:
 | Role | Markdown file in `roles/` (extended frontmatter on the standard agent spec format) |
 | Executor dispatch | Task invocation with the Role's spec loaded |
 | Multi-instance | Multiple parallel Task invocations in one Coordinator response |
-| Brief | Structured JSON passed in Task prompt, generated by the wire output style |
+| Brief (optional) | Structured JSON passed in a Task prompt or answer, generated by the wire output style |
 | Deliverable | Markdown report written by the Executor, captured by the deliverable output style |
-| Lifecycle hooks | Native session, tool, and stop hooks |
+| Lifecycle hooks | Native session, tool, subagent and stop hooks |
+| Continuity | The SubagentStart hook's `additionalContext`, the runtime's channel for adding context to a subagent |
+| Knowing whether a background agent is still running | The `background_tasks` list the runtime sends with Stop |
 | Slash commands | Native custom commands |
-| State persistence | SQLite + JSONL on disk; no runtime feature required |
+| State persistence | SQLite on disk; no runtime feature required |
 
-The two shipped output styles are both first-class runtime assets. `wire` is for intra-team Brief JSON and should be selected for Executor-to-Executor handoffs. `deliverable` is for the final Principal-facing Markdown synthesis. Installer layout only changes their installed names: `metaensemble-wire.md`/`metaensemble-deliverable.md` in namespaced layout, `wire.md`/`deliverable.md` in top-level layout.
+The two shipped output styles are both first-class runtime assets. `deliverable` is the default and is for Principal-facing Markdown. `wire` is for a terse JSON answer that another Executor will consume, when the Coordinator asks for one. Installer layout only changes their installed names: `metaensemble-wire.md`/`metaensemble-deliverable.md` in namespaced layout, `wire.md`/`deliverable.md` in top-level layout.
 
 This is why MetaEnsemble can ship today. Every required primitive exists; MetaEnsemble is the conventions layer that gives them a coherent shape.
 
@@ -492,7 +578,7 @@ One Executor. One Run. One Deliverable.
 /dispatch explore-cache-strategies --role backend --fanout 3
 ```
 
-Three Executors from `backend`, each given a divergent Brief (different hypothesis or constraint). Three Deliverables. Coordinator synthesizes; the Principal sees the synthesis plus links to each independent Deliverable.
+Three Executors from `backend`, each given a divergent prompt (different hypothesis or constraint). Three Deliverables. Coordinator synthesizes; the Principal sees the synthesis plus links to each independent Deliverable.
 
 ### Consensus
 
@@ -500,7 +586,7 @@ Three Executors from `backend`, each given a divergent Brief (different hypothes
 /dispatch review-pr-42 --role review --consensus 3
 ```
 
-Three review Executors execute the same task. Outputs joined into a majority/dissent report. Diverging signals surface explicitly rather than averaging away.
+Three review Executors execute the same task. Outputs are joined into a majority/dissent report. The majority is the position held by the most reviewers, not the first one read; every other position is listed with the reviewers who hold it, and a tie is reported as a split with no majority. Diverging signals surface explicitly rather than averaging away.
 
 ### Shadow
 
@@ -556,7 +642,7 @@ A Role is not a static spec. It is a versioned organizational structure with a c
 
 ### 13.1 Creation
 
-Roles enter the system in two ways. The first is **manual creation** by the Principal: a new file at `roles/<role_id>.md` with the spec frontmatter populated (responsibilities, model tier, allowed tools, output style, onboarding fields), committed to the project's `.metaensemble/`. The Coordinator picks up the new Role on the next session. The second is **observability-driven recruitment**, deferred to v0.2.0, in which the Ledger surfaces patterns of bad-fit work and proposes a new Role spec for Principal approval. v0.1.0 ships only manual creation.
+Roles enter the system in two ways. The first is **manual creation** by the Principal: a new file at `roles/<role_id>.md` with the spec frontmatter populated (responsibilities, model tier, allowed tools, output style, onboarding fields), committed to the project's `.metaensemble/`. The Coordinator picks up the new Role on the next session. The second is **observability-driven recruitment**, reserved for a later release, in which the Ledger surfaces patterns of bad-fit work and proposes a new Role spec for Principal approval. Only manual creation ships today.
 
 ### 13.2 Onboarding
 
@@ -574,7 +660,7 @@ onboarding:
   mentor_role: code-quality
 ```
 
-The Coordinator loads the onboarding Manifest into the Brief on the first dispatch of any Executor of this Role. Subsequent dispatches do not re-load it because the Executor's accumulated Run history makes the onboarding redundant. **Onboarding fires once per Executor identity, not once per Run.** This single-fire semantics is why the Ledger query `runs WHERE executor_id = ?` is the basis of the "is this a first dispatch?" check, not a separate flag.
+The `onboarding` block ships as a field of the Role spec. Loading it is not automated yet (§13.5): nothing reads the block at dispatch, so today the Coordinator hands a new Executor this context by listing the same files in the dispatch Manifest. The intended behavior is that onboarding is loaded on the first dispatch of any Executor of the Role and not again, because from the second dispatch on the Executor is handed its own Run history (§14). **Onboarding is meant to fire once per Executor identity, not once per Run**, with the Ledger query `runs WHERE executor_id = ?` as the "is this a first dispatch?" check.
 
 Onboarding has the same shape as the typed handoff in §7: file pointers, peer references, convention references. It is a Manifest, written ahead of time, that defines the new Role's institutional context.
 
@@ -584,27 +670,30 @@ Role specs are versioned. The frontmatter `version` field follows semver. Breaki
 
 ### 13.4 Sunset
 
-Planned lifecycle semantics: Roles unused for 60 days should be flagged for archive. Archive will not delete the Role — it will move the spec to `roles/_archive/<role_id>.md` and mark all Executors of that Role as `status: retired`. The archive is intended as a soft delete: restoring a Role should be a single-file move back, with all prior Run history intact in the Ledger. The 60-day auto-flag and manual archive command are reserved for v0.2.0; v0.1.0 ships the Role fields that make this future lifecycle possible, but it does not enforce or execute archiving.
+Planned lifecycle semantics: Roles unused for 60 days should be flagged for archive. Archive will not delete the Role — it will move the spec to `roles/_archive/<role_id>.md` and mark all Executors of that Role as `status: retired`. The archive is intended as a soft delete: restoring a Role should be a single-file move back, with all prior Run history intact in the Ledger. The 60-day auto-flag and manual archive command are reserved for a later release; the Role fields that make this lifecycle possible ship today, but nothing enforces or executes archiving.
 
-### 13.5 What ships in v0.1.0
+### 13.5 What ships today
 
-| Capability | v0.1.0 | Reserved |
+| Capability | Shipped | Reserved |
 |---|---|---|
 | Manual Role creation | ✅ | |
-| Onboarding-Manifest schema (field in spec) | ✅ | |
-| Role version frontmatter (field in spec) | ✅ | |
-| Onboarding loaded on first dispatch | | v0.2.0 |
-| Auto-retire Executors on major version bump | | v0.2.0 |
-| Manual sunset / archive | | v0.2.0 |
-| Observability-driven recruitment | | v0.2.0 |
-| Sophisticated onboarding synthesis | | v0.2.0 |
-| Sunset auto-flag at 60 days | | v0.2.0 |
+| Onboarding block (field in spec) | ✅ | |
+| Role version frontmatter (field in spec), recorded on every Run | ✅ | |
+| A standing Executor handed its own Run history at dispatch | ✅ | |
+| Onboarding loaded on first dispatch | | not yet |
+| Auto-retire Executors on major version bump | | not yet |
+| Manual sunset / archive | | not yet |
+| Observability-driven recruitment | | not yet |
+| Sophisticated onboarding synthesis | | not yet |
+| Sunset auto-flag at 60 days | | not yet |
 
 ---
 
-## 14. Cross-session relaunch
+## 14. Continuity and cross-session relaunch
 
-Executor identity is a registry row, so it persists trivially. Relaunch reads back the Executor and reconstructs context.
+Executor identity is a registry row, so it persists trivially. What gives the identity substance is the record behind it: every Run's outcome, how far it was verified, the files it touched, and the report it delivered. When an Executor names no file of its own, its delivered report is saved at `<report_root>/runs/<run_id>.md`, and the Run points at it. Continuity reads that record.
+
+**At dispatch.** When a dispatch reuses a standing Executor, the SubagentStart hook hands the subagent a short history before its first prompt, through the runtime's own channel for adding context to a subagent. The history lists its recent Runs, newest first: when, the outcome and how far it was verified, where the report is, and the files touched. It carries pointers, not contents, and is capped at five Runs and about 1,800 characters, so continuity costs a few hundred tokens however long the history grows. A fresh Executor has no history and gets none. If the session has dispatches waiting for more than one Executor of the same Role, nothing is added: a history handed to the wrong colleague is worse than none.
 
 **Cheap relaunch (default):**
 
@@ -613,10 +702,11 @@ Executor identity is a registry row, so it persists trivially. Relaunch reads ba
 ```
 
 Loads:
-- The Executor's Role spec
-- The Brief from its last Run
-- The summary section of its last Deliverable
+- The Executor's identity and status
+- Its recent Run history (the last eight Runs), with outcomes, verification and report paths
+- The summary section of its most recent report
 - The list of related Executors (for handoff context)
+- The most recent Brief, when a Run recorded one
 
 This is enough to continue most lines of work without re-reading full prior outputs.
 
@@ -627,11 +717,12 @@ This is enough to continue most lines of work without re-reading full prior outp
 ```
 
 Loads everything cheap relaunch loads, plus:
-- Full text of the last Deliverable
-- Full text of all Briefs in the Executor's Run history
-- The full Manifest if one was active
+- A longer history (up to fifty Runs)
+- The full text of its most recent reports (up to five)
 
 Use deep relaunch when the cheap version proves insufficient — never as the default. Cost is proportional to the Executor's Run history length.
+
+The Coordinator composes the new dispatch with a `[continuing: <alias>]` marker, so the recording layer reuses the Executor's row and the new Run joins the same history.
 
 ---
 
@@ -643,9 +734,9 @@ MetaEnsemble's design produces measurable budget benefits. The summary below is 
 |---|---|---|
 | Per-Executor model tiering | Role spec declares tier; only Roles that need Opus get Opus | Ledger; PERFORMANCE §1.1 |
 | Eliminated re-search | Manifests carry typed file/line pointers | Hook log; PERFORMANCE §1.1 |
-| Compressed wire | Briefs are terse JSON, not English context | `test_perf_handoff.py`; PERFORMANCE §4 |
+| Compact handoff | A Manifest points at files and line ranges instead of restating them; an optional Brief is terse JSON | `test_perf_handoff.py`; PERFORMANCE §4 |
 | Window-aware dispatch | PreToolUse hook blocks at hard cap | Ledger; ARCHITECTURE §9 |
-| Eliminated re-derivation | Persistent Executor identity skips re-introduction | `test_perf_e2e.py`; PERFORMANCE §2 |
+| Less re-derivation | A standing Executor is handed pointers to its own prior reports instead of starting cold | `test_perf_e2e.py`; PERFORMANCE §2 |
 
 Every claim about MetaEnsemble's performance is tied to a measurement in the Ledger or to a benchmark in PERFORMANCE.md §4. No claim ships without backing data from MetaEnsemble's own runs, and no implementation lands that violates the engineering rules in PERFORMANCE.md §3 without explicit revision of those rules in the same change.
 
@@ -680,7 +771,7 @@ A system that exists in code but not in deployment is not a system. The architec
 
 Two operational phases govern deployment. The **inspection phase** reads the user's `~/.claude/` and the project's `.claude/` to take typed inventory of existing artifacts, detect name collisions with MetaEnsemble's curated set, and propose per-Role relevance from filesystem signals. Inspect writes a short Markdown report at `<project>/.metaensemble/inspection-<timestamp>.md` AND a companion `install-decisions.yaml` — the user's editable choice surface. Every agent and every curated Role gets one entry with a sensible default and a one-line rationale; the user edits the lines they disagree with and saves. No other state changes during inspection.
 
-The **install phase** reads `install-decisions.yaml` and honors every per-agent choice. The layout flag controls only where MetaEnsemble's own pieces install — namespaced subdirectories in `namespaced` layout, top-level placement with collision refusal in `top-level` layout. The four agent-handling cases (`collision`, `user_unique`, `curated_relevant`, `curated_optional`) and the seven actions (`keep_yours`, `take_ours`, `keep_both`, `preserve`, `convert`, `activate`, `retire`) are defined in DEPLOYMENT.md and consumed by the installer at plan time. Every applied action is recorded in a backup directory at `<project>/.metaensemble/backups/<timestamp>/`. The full set is reversible by `metaensemble unadopt` (project scope) and `metaensemble user-teardown` (user scope), which walk every install's plan in reverse chronological order. `metaensemble export-agents` provides a parallel escape hatch that reverse-converts Roles back to Claude Code agent files even when the install backups directory is missing.
+The **install phase** reads `install-decisions.yaml` and honors every per-agent choice, and ends by writing the adoption record (§4) that makes the folder a project. The layout flag controls only where MetaEnsemble's own pieces install — namespaced subdirectories in `namespaced` layout, top-level placement with collision refusal in `top-level` layout. The four agent-handling cases (`collision`, `user_unique`, `curated_relevant`, `curated_optional`) and the seven actions (`keep_yours`, `take_ours`, `keep_both`, `preserve`, `convert`, `activate`, `retire`) are defined in DEPLOYMENT.md and consumed by the installer at plan time. Every applied action is recorded in a backup directory at `<project>/.metaensemble/backups/<timestamp>/`. The full set is reversible by `metaensemble unadopt` (project scope) and `metaensemble user-teardown` (user scope), which walk every install's plan in reverse chronological order. `metaensemble export-agents` provides a parallel escape hatch that reverse-converts Roles back to Claude Code agent files even when the install backups directory is missing.
 
 The Coordinator reads `<project>/.metaensemble/active-roles.yaml` at dispatch time. The file lists every Role the Coordinator can dispatch in this project: the user's preserved native agents, the user's converted Roles, the curated Roles the user activated, and (for `keep_both` collisions) the `-me`-suffixed curated counterparts. Names the user explicitly retired live in `inactive_roles`; the Coordinator refuses dispatches against them.
 

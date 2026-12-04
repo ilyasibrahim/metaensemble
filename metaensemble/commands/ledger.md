@@ -1,6 +1,6 @@
 ---
 name: ledger
-description: Query the Ledger via named subcommands. Subcommands — recent, by-executor, by-task, window. Forbidden — ad-hoc SQL.
+description: Query the Ledger via named subcommands. Subcommands — recent, by-executor, by-task, window, export. Forbidden — ad-hoc SQL.
 ---
 
 When the Principal invokes `/ledger <subcommand> [args]`, run the runner and relay its output unchanged:
@@ -15,5 +15,8 @@ Subcommands:
 - `by-executor <executor_id_or_alias> [--limit N]` — Runs for one Executor; accepts UUID or alias
 - `by-task <task_id> [--limit N]` — Runs for one Task
 - `window <window_id>` — aggregate burn for one 5-hour window bucket
+- `export [-o FILE]` — every Run as JSON lines, for reading elsewhere. Not a backup; `metaensemble backup` is.
+
+An outcome shown as `ok (reported)` is what the Executor said. `ok (verified)` passed every enabled check. Relay the difference as printed.
 
 Per `PERFORMANCE.md` §3 R1, every subcommand maps to a named query in `metaensemble/lib/ledger.py`. Ad-hoc SQL is forbidden; if the Principal asks a question that no subcommand answers, propose a new named query in `lib/ledger.py` rather than reaching for raw SQL.

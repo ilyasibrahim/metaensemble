@@ -16,11 +16,11 @@ source code.
 |---|---|---|
 | MetaEnsemble core (`metaensemble/`) | Yes, code review + tests. | — |
 | The Principal's `~/.metaensemble/` (Roles, vendored runtime at `runtime/` plus history under `runtime-versions/`, budgets, rate-limit cache). | Yes. The Principal owns this directory by construction. | — |
-| `<project>/.metaensemble/` of a project the Principal authored | Yes. The Principal opted in via `metaensemble setup` or `metaensemble adopt`. | — |
-| `<project>/.metaensemble/` of an *arbitrary* adopted repo | Partial. Inspect/install steps prompt; the Principal approves; `install-decisions.yaml` is editable before apply. | YAML/Markdown content is parsed defensively; no arbitrary code from the project's `.metaensemble/` is executed. |
-| `install-decisions.yaml` | Trusted only if the Principal wrote/reviewed it. | A repo that ships a pre-populated `install-decisions.yaml` is not honored — the installer regenerates it from the inspection unless the Principal explicitly opts in. |
+| `<project>/.metaensemble/` of a project the Principal adopted on this machine | Yes. The Principal opted in via `metaensemble setup` or `metaensemble adopt`. Adopting is the trust decision: from then on the hooks act in the folder, and the deliverable check runs the project's test suite and any commands listed under `axis_commands` in `<project>/.metaensemble/quality.yaml`, as the Principal. | — |
+| `<project>/.metaensemble/` of a folder the Principal has **not** adopted on this machine | No. | The hooks do nothing there, whatever the folder contains. An `adoption.json` that arrived with the folder (a cloned repository, a copied project) is not acted on: an adoption counts only if it is on the Principal's own list at `~/.metaensemble/adopted-projects.json`, which only `adopt`, `init` and `migrate` write. Session start and `metaensemble doctor` say when a folder carries such a record. |
+| `install-decisions.yaml` | Trusted only if the Principal wrote/reviewed it. | `adopt` honors the file it finds, prints which file it used, and `adopt --dry-run` shows every action it would take. A repository can ship a pre-populated file, so read it, and the project's `quality.yaml`, before adopting a repository you did not author. |
 | The agent runtime's `settings.json` | Yes, the Principal owns it. The installer reads and writes it via JSON parse + targeted merge; user keys are preserved verbatim. | — |
-| Subagent outputs (tool_response, transcript JSONL) | Partial. The Ledger records what was returned; the quality gate runs locally; nothing is automatically executed from the response. | Returned shell snippets and code blocks are inert until the Principal runs them. |
+| Subagent outputs (tool_response, transcript JSONL) | Partial. The Ledger records what was returned and the report is saved as a file; nothing is executed from the response. | Returned shell snippets and code blocks are inert until the Principal runs them. What an Executor *wrote into the project* is a different matter: in an adopted project the deliverable check runs the test suite, which executes project code, including code the Executor just wrote. That is the purpose of the check, and it runs with the Principal's permissions. Disable the correctness axis in `quality.yaml` for a project where that is not acceptable. |
 
 ## Asset inventory per hook
 
@@ -30,12 +30,20 @@ of paths. The audit test
 
 | Hook | Reads | Writes | Executes |
 |---|---|---|---|
-| `session_start.py` | Ledger DB, `pending/` sidecars, runtime rate-limits feed | Ledger DB (reconcile rows), deletes sidecars older than 1h | None |
-| `pre_task.py` | Ledger DB, Manifest YAML at the path the prompt names, budgets.yaml | Pending-Run sidecar, notify/blocks sentinels under `.metaensemble/state/` | None |
-| `post_task.py` | Ledger DB, pending sidecar, manifest YAML, runtime transcript JSONL (if `transcript_path` provided), changed files for quality runners | Run row, deliverables_index.jsonl, deletes the sidecar | Quality runners (bandit, radon, ruff, coverage) on locally-changed files |
-| `file_event.py` | Active-dispatch sidecar, file-tool payload paths, current transcript tail for `/dispatch` detection | File-tool event JSONL under `.metaensemble/state/file-events/` | None |
+| every hook | The adoption record at or above the working directory, and the Principal's list of adoptions | Nothing, when the folder is not an adopted project | None |
+| `session_start.py` | Ledger DB, `pending/` records, runtime rate-limits feed | Run rows for other sessions' Runs that were seen to stop or passed the horizon; removes their pending records | None |
+| `pre_task.py` | Ledger DB, Manifest YAML at the path the prompt names, budgets.yaml | Pending-Run record, notify/blocks sentinels under `.metaensemble/state/`, the session's entry under `~/.metaensemble/state/sessions/` | None |
+| `post_task.py` | Ledger DB, pending record, Manifest YAML, the runtime's transcripts for the session and the subagent, the files the Run touched | Run row, the Run's report under the project's report root, removes the pending record | The deliverable check (below), for a dispatch the session waited on |
+| `subagent_start.py` | Ledger DB, pending records | Nothing (returns a short history as context for the subagent) | None |
+| `subagent_stop.py` | Pending record, the subagent's transcript, the files the Run touched | The stop observation and the check's result, on the pending record | The deliverable check (below), for a background agent |
+| `file_event.py` | Pending records, file-tool payload paths, the tail of the current transcript (text the Principal typed only) | File-tool events by agent id under `.metaensemble/state/file-events/`. It also refuses an Executor's write that resolves outside the project root, except under the system's temporary directories and the runtime's own state for the project under `~/.claude/projects/` | None |
 | `deliverable_sync.py` | Output of the runtime's Write tool | `deliverables_index.jsonl` | None |
-| `session_summary.py` | Ledger DB, runtime rate-limits feed | Ledger DB (Layer-1 reconcile rows) | None |
+| `session_summary.py` | Ledger DB, pending records, runtime rate-limits feed | Run rows for this session's finished Runs; removes their pending records | The deliverable check, only for a stop that was handled before its launch was recorded |
+| `session_end.py` | Pending records | Run rows for the session's remaining Runs; removes their pending records | None |
+
+**The deliverable check** runs `pytest` (under `coverage` when installed), `bandit`, `ruff` and `radon` on the project, plus any command listed under `axis_commands` in the project's `quality.yaml`. Commands are split into an argument list and run without a shell, in the project root, with a timeout. The test suite and the configured commands execute project code by design. They run only in a project the Principal adopted on this machine.
+
+The maintenance commands (`migrate`, `backup`, `restore`) are run by the Principal, not by a hook. They write under `<project>/.metaensemble/` (snapshots, the migration journal, the adoption record) and to the Principal's list of adoptions.
 
 ## Engineering invariants (enforced by tests)
 
@@ -50,7 +58,7 @@ The hook-security audit test
 | `os.system(...)` is never used. | Same reason as `shell=True`: a True shell expands metacharacters. |
 | `eval(...)` and `exec(...)` are not present. | Either turns text into code. |
 | Every JSON parse is wrapped in `try/except` that handles `json.JSONDecodeError`. | A malformed transcript line must not crash a hook. |
-| Every file write targets a path inside `~/.metaensemble/`, `<project>/.metaensemble/`, or `<home>/.claude/`. | Hooks must not write outside their own state and the Principal-configured runtime directory. |
+| Every file write targets a path inside `~/.metaensemble/`, `<project>/.metaensemble/`, `<home>/.claude/`, or the project's report root. | Hooks must not write outside their own state and the Principal-configured runtime directory. The report root (`report_root` in `install-decisions.yaml`, by default `.metaensemble/reports`) is where a Run's delivered report is saved, and it is always inside the adopted project. |
 
 Run the audit:
 
@@ -68,12 +76,16 @@ caught on PR.
   could do; MetaEnsemble does not defend against that boundary.
 - **Malicious Principal.** The Principal owns the local runtime. MetaEnsemble
   records what they do; it does not prevent them from doing it.
-- **Filesystem races.** Hooks are short-lived and idempotent; the
-  pending-sidecar protocol assumes one runtime instance at a time per
-  project. Multi-runtime concurrency on the same project is not a
-  supported configuration in v0.1.0.
+- **Filesystem races.** Hooks are short-lived and idempotent: pending
+  records are written atomically and a Run is inserted once. Several
+  sessions in one project on one machine are handled. One project's
+  Ledger shared between machines is not a supported configuration.
+- **A hostile project the Principal chose to adopt.** Adoption is the
+  trust decision. After it, the project's `quality.yaml` commands and
+  its test suite run with the Principal's permissions. MetaEnsemble
+  does not sandbox them.
 
-## v0.2.0 roadmap items
+## Roadmap items
 
 - **Signed install plans.** A `signature.yaml` shipped under
   `<project>/.metaensemble/` would let the installer verify that an
@@ -85,8 +97,8 @@ caught on PR.
   Manifest declare a narrower tool-set per Executor and have the
   PreToolUse hook enforce it. This requires runtime-side cooperation
   that does not yet exist in Claude Code.
-- **Audit log signing.** The Ledger is currently a plain SQLite + JSONL
-  pair. Append-only signed logs are a future hardening step; the
+- **Audit log signing.** The Ledger is a plain SQLite database.
+  Append-only signed logs are a future hardening step; the
   application-side invariant ("never `UPDATE` a Run row") is already
   enforced, but a malicious local actor can still rewrite the file.
 

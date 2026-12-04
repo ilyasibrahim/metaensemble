@@ -24,6 +24,11 @@ the full matrix.
    load-bearing and review-blocking — R1 (named-query API only; no ad-hoc SQL
    outside `lib/ledger.py`) and R7 (hooks are fast, idempotent, and never
    block on their own failures) reject more PRs than anything else.
+   Two rules sit beside them. A hook writes no project state unless it has
+   found an adopted project (`metaensemble/lib/project.py`). A Run is
+   written to the Ledger in one place, `metaensemble/lib/lifecycle.py`, on
+   evidence of how it ended; a new hook stores what it observed and leaves
+   the writing to that module.
 2. **Check `docs/ARCHITECTURE.md`** for the layer you are touching. Core
    (`metaensemble/`) is project-agnostic by a hard rule; project-specific
    knowledge belongs in `<project>/.metaensemble/`.
@@ -49,7 +54,11 @@ the full matrix.
   false. The suite is the contract; "it works locally" is not.
 - Tests must not touch real user state. The suite isolates `HOME` and the
   hook error log; if your test needs a project layout, build it under
-  `tmp_path`.
+  `tmp_path`, and adopt it with `write_adoption` so that the test's home
+  directory knows the adoption.
+- A test for a defect asserts the correct behavior and names, in its
+  docstring, why it failed before the fix. A test for a hook drives the
+  hook as a subprocess with a payload shaped like the runtime's.
 - Perf-sensitive paths have CI-gated benchmarks (`test_perf_*.py`). Run them
   before opening a PR that touches hooks, the Ledger, or schema validation.
 

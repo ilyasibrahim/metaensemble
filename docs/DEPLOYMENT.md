@@ -18,7 +18,67 @@ Deployment runs in two phases, and the split is the load-bearing safety property
 
 MetaEnsemble is installed *per project*: `cd` into a project's root, run `metaensemble adopt`, and that project's `.metaensemble/` is created in isolation from any other project's. Each project keeps its own Ledger, Manifests, budgets, and install decisions. The user-level layer (`~/.metaensemble/` — the vendored runtime under `runtime/` and `runtime-versions/`, converted user-layer Roles, default budgets, install records, captured runtime rate-limits feed) is shared across every project.
 
-Run `metaensemble projects` from any directory to see the full inventory: every project Claude Code has seen on this machine, with its status (adopted / needs migrate / stray state / not adopted), run count, and last-run timestamp. `metaensemble projects --prune` removes stale Claude Code registry entries whose cwd no longer exists before printing the table. The Coordinator reads only the current project's state, so day-2 commands like `/standup`, `/limits`, and `/perf` always show the project you `cd`'d into.
+Run `metaensemble projects` from any directory to see the full inventory: every project Claude Code has seen on this machine, with its status (adopted / needs adopt / needs migrate / stray state / not adopted), run count, and last-run timestamp. `metaensemble projects --prune` removes stale Claude Code registry entries whose cwd no longer exists before printing the table. The Coordinator reads only the current project's state, so day-2 commands like `/standup`, `/limits`, and `/perf` always show the project you `cd`'d into.
+
+### The adoption record
+
+`metaensemble adopt` ends by writing `<project>/.metaensemble/adoption.json`. That file is what makes a folder a project, and it is the only thing that does. The hooks are registered once per machine and fire in every session, so each one first looks for an adoption record: at or above the session's working directory, then at or above the folder the session started in. If it finds one, it acts for that project. If it finds none, it answers "continue" and writes nothing.
+
+In practice:
+
+- A session opened in a subfolder of an adopted project records into the project. No state folder appears in the subfolder.
+- A session opened in a folder nobody adopted, in a parent folder above several projects, or in the home directory records nothing and creates nothing. The home directory and the filesystem root cannot be adopted at all.
+- A linked git worktree has no `.metaensemble/` of its own (the folder is ignored by git), so a session there records into the main checkout's project.
+- A dispatch can name its project explicitly with a `[project: /abs/path]` marker in the prompt, which is how a session above several projects dispatches into one of them.
+- `metaensemble unadopt` removes the record. The project's `.metaensemble/` stays, and the hooks stop acting there.
+- The record has to have been made on this machine. Adopting also notes the adoption in your own list at `~/.metaensemble/adopted-projects.json`, and a record that is not on that list is ignored. A repository you clone that happens to contain `.metaensemble/adoption.json`, or a project folder you copy from another machine, is therefore inert until you run `metaensemble adopt` in it. Session start, `metaensemble doctor` and `metaensemble projects` (status `needs adopt`) tell you when a folder is in that state. If you delete `~/.metaensemble/`, every project needs `metaensemble adopt` once more; its Ledger and reports are untouched.
+
+Commands follow the same rule: `metaensemble standup`, `ledger`, `backup` and the rest work from any subfolder of the project, and outside a project they say so and create nothing.
+
+### Upgrading from a version before 0.4.0
+
+Earlier versions decided which project they were in from the folder the session happened to be in, and treated any folder with a `.metaensemble/state/` in it as a project. Version 0.4.0 replaces that with the adoption record, and adds columns to the Ledger. A project adopted earlier therefore has to be moved over once. Until it is, the hooks record nothing in it, and say so at session start: an existing Ledger is not changed without a snapshot.
+
+```bash
+pip install --upgrade metaensemble
+metaensemble user-setup --layout=<the layout you use>   # new launcher, new hook registrations
+metaensemble doctor                                      # C4 and C14 list what needs migrating
+
+cd <project>
+metaensemble migrate --dry-run     # report what is there and what would be done; changes nothing
+metaensemble migrate               # do it
+```
+
+What `migrate` does, in order:
+
+1. **Reports.** Runs recorded, by outcome; Runs still pending; table changes to apply; dispatch markers left by the earlier version; state folders in places that never adopted the framework. `--dry-run` stops here.
+2. **Snapshots the Ledger** through SQLite's backup interface, compares the snapshot with the Ledger table by table, and restores it into a scratch folder to prove that it restores. A plain file copy is not used: the Ledger runs in write-ahead-log mode, and a copy of the main file can silently miss committed Runs.
+3. **Brings the tables up to date,** then checks that every value the Ledger held is still there. If the tables cannot be brought up to date, or a value would be lost, the snapshot is put back and the project is left as it was.
+4. **Writes the adoption record,** and an inventory of the Runs recorded so far (`.metaensemble/legacy-runs.json`). Those Runs are kept as they were written; the inventory says how to select them and what to bear in mind when reading them.
+5. **Removes dispatch markers** that point at this project or at folders that no longer exist. This version reads none.
+
+It is safe to run twice: on a migrated project it changes nothing. Each step is noted in `.metaensemble/migration.json` as it completes, so a run that is interrupted is picked up where it stopped. `metaensemble adopt` on such a project runs the migration first.
+
+To go back:
+
+```bash
+metaensemble migrate --rollback
+```
+
+restores the snapshot, removes the adoption record and the inventory, and keeps the Runs recorded since the migration in a snapshot of their own. Version 0.3.0 cannot read a migrated Ledger (it does not know the added columns), so roll back before reinstalling it.
+
+State folders the earlier versions left in places that never adopted the framework (a subfolder a session happened to be in, a workspace root, the home directory) are listed by `migrate`, by `metaensemble doctor` (`C14`) and by `metaensemble projects`. They are never changed or deleted automatically. One that holds no Runs is a leftover and can be deleted. One that holds Runs can be kept as an archive, or adopted if the folder should be a project.
+
+### Backing up the Ledger
+
+```bash
+metaensemble backup                 # snapshot into <project>/.metaensemble/snapshots/
+metaensemble backup -o /some/dir    # or somewhere else
+metaensemble backup --list
+metaensemble restore <snapshot>     # what is there now is snapshotted first
+```
+
+A snapshot holds the database and the records of Runs that were still pending. It is taken and checked the same way as the one `migrate` takes. `restore` never removes a pending Run, and reports any Runs that were recorded after the snapshot and are therefore not in the restored Ledger; they remain in the snapshot it took first. `metaensemble ledger export` writes the Runs as JSON lines for reading elsewhere. It holds Runs only and is not a backup.
 
 ---
 
@@ -165,21 +225,28 @@ dependencies are `jsonschema` and `pyyaml` only; the quality runners are the
 optional `[quality]` extras above. Tested on macOS and Linux; Windows is not
 currently exercised.
 
-**Claude Code hook events.** The full lifecycle needs `SessionStart`,
-`PreToolUse`, `PostToolUse`, `SubagentStop`, and `Stop`. Older runtimes
-degrade rather than break: without `Stop`, Layer-1 reconciliation is lost and
-`metaensemble reconcile` is the workaround; without `SubagentStop`,
-background-dispatched Runs are recovered by the reconcile sweep instead of
-finalizing at subagent stop.
+**Claude Code hook events.** The lifecycle needs `SessionStart`,
+`PreToolUse`, `PostToolUse`, `SubagentStop`, and `Stop`, and uses
+`PostToolUseFailure`, `SubagentStart`, `SessionEnd` and the `background_tasks`
+list sent with `Stop` when the runtime provides them. Tested on Claude Code
+2.1.334. Runtimes that lack an event degrade rather than break: without
+`SubagentStart` a standing Executor is not handed its history; without
+`SessionEnd` a Run still pending when its session ends is recorded at the next
+session start if it was seen to stop, and otherwise after seven days or by
+`metaensemble reconcile`; without `background_tasks` only Runs that were seen
+to stop are recorded at the end of a turn. Where an event does not carry what
+the hooks read, the Run is recorded as `unknown`.
 
-**Concurrency.** One runtime per project. The Ledger is a single-writer
-SQLite database; concurrent multi-runtime use against the same project is not
-supported in v0.1.0.
+**Concurrency.** Several sessions in one project on one machine are handled:
+each settles only its own Runs, and a Run is inserted once. The Ledger is a
+single-writer SQLite database; sharing one project's Ledger between machines
+is not supported.
 
-**Storage.** Measured Ledger growth is ~1.6 KiB per Run — about 1.5 MiB
-after 1,000 fully populated Runs (see PERFORMANCE.md §5.1). Briefs and
-Deliverables are separate files and dominate footprint on prose-heavy
-projects.
+**Storage.** Measured Ledger growth is between 1.3 and 4.3 KiB per Run,
+depending on how much the deliverable check stored (see PERFORMANCE.md §5.1).
+Reports and Deliverables are separate files and dominate footprint on
+prose-heavy projects. Snapshots are full copies of the database and stay until
+you delete them.
 
 **iCloud-synced paths.** Host active projects outside iCloud-synced
 directories, or exclude them from sync. iCloud's dataless-placeholder state
@@ -220,7 +287,7 @@ User setup writes a backup directory at `~/.metaensemble/installs/<timestamp>/` 
 
 Rollback mirrors the install split:
 
-- `metaensemble unadopt [<project>]` reverses project-scope actions and strips the managed `.gitignore` block. The project's `.metaensemble/` directory remains so the Ledger, manifests, briefs, inspection outputs, and backups are available for re-adoption.
+- `metaensemble unadopt [<project>]` reverses project-scope actions and strips the managed `.gitignore` block. It also removes the adoption record, so the hooks stop acting in the folder. The project's `.metaensemble/` directory remains so the Ledger, manifests, reports, snapshots, inspection outputs, and backups are available for re-adoption.
 - `metaensemble unadopt --purge-state [<project>]` also deletes `<project>/.metaensemble/`.
 - `metaensemble user-teardown` reverses user-scope actions: managed slash commands, output styles, the protocol skill, lifecycle hooks, and statusline wiring. The vendored runtime at `~/.metaensemble/runtime/` survives so it stays usable as a recovery anchor; `--purge-state` removes it along with the rest of `~/.metaensemble/`.
 - `metaensemble user-teardown --purge-state` also deletes `~/.metaensemble/`.
@@ -276,8 +343,9 @@ metaensemble unadopt --purge-state
 metaensemble user-teardown --purge-state
 ```
 
-The reconcile step writes every stranded pending sidecar to the Ledger
-before the purge removes project state. The two rollback commands then
+The reconcile step records every Run still pending (as `unknown` where
+nothing showed how it ended) before the purge removes project state. To
+keep the Ledger itself, run `metaensemble backup -o <dir>` first. The two rollback commands then
 remove managed hooks, commands, skills, output styles, the project
 `.metaensemble/`, and `~/.metaensemble/`. They intentionally leave the
 Python package installation in place; remove that separately with
@@ -335,11 +403,21 @@ Then add MetaEnsemble's hooks to `~/.claude/settings.json` under the `hooks` key
       {"matcher": "NotebookEdit", "hooks": [{"type": "command", "command": "/path/to/venv/bin/python <site-packages>/metaensemble/hooks/file_event.py"}]},
       {"matcher": "Write", "hooks": [{"type": "command", "command": "/path/to/venv/bin/python <site-packages>/metaensemble/hooks/deliverable_sync.py"}]}
     ],
+    "PostToolUseFailure": [
+      {"matcher": "Task",  "hooks": [{"type": "command", "command": "/path/to/venv/bin/python <site-packages>/metaensemble/hooks/post_task.py"}]},
+      {"matcher": "Agent", "hooks": [{"type": "command", "command": "/path/to/venv/bin/python <site-packages>/metaensemble/hooks/post_task.py"}]}
+    ],
+    "SubagentStart": [{"matcher": "*", "hooks": [{"type": "command", "command": "/path/to/venv/bin/python <site-packages>/metaensemble/hooks/subagent_start.py"}]}],
     "SubagentStop": [{"matcher": "*", "hooks": [{"type": "command", "command": "/path/to/venv/bin/python <site-packages>/metaensemble/hooks/subagent_stop.py"}]}],
-    "Stop": [{"matcher": "*", "hooks": [{"type": "command", "command": "/path/to/venv/bin/python <site-packages>/metaensemble/hooks/session_summary.py"}]}]
+    "Stop": [{"matcher": "*", "hooks": [{"type": "command", "command": "/path/to/venv/bin/python <site-packages>/metaensemble/hooks/session_summary.py"}]}],
+    "SessionEnd": [{"matcher": "*", "hooks": [{"type": "command", "command": "/path/to/venv/bin/python <site-packages>/metaensemble/hooks/session_end.py", "timeout": 20}]}]
   }
 }
 ```
+
+Add one more `PostToolUse` entry with the matcher `SubagentHandback` and the `post_task.py` command, so that a report a subagent hands back through that tool is captured. The `timeout` on `SessionEnd` matters: the runtime's default budget for that event is 1.5 seconds.
+
+The hooks act only in an adopted project, so manual wiring is not enough by itself: run `metaensemble init` (or `adopt`) in each project to write its adoption record.
 
 The installer (`metaensemble adopt`) generates these entries automatically with the correct absolute paths and your active Python interpreter.
 
@@ -404,8 +482,9 @@ metaensemble user-setup --layout=namespaced  # or --layout=top-level
 #   hook entries into ~/.claude/settings.json.
 
 metaensemble doctor
-# → nine diagnostic checks (C1 and C6 marked SKIP in v0.1.0 as legacy);
-#   --fix applies safe remediations.
+# → seventeen diagnostic checks (C1 and C6 are legacy and marked SKIP).
+#   The project checks answer for the adopted project the current folder
+#   belongs to. --fix applies safe remediations.
 metaensemble doctor --fix
 
 # Survey
@@ -415,7 +494,8 @@ metaensemble inspect
 
 # Install
 metaensemble init
-# → initialize project state (idempotent; install auto-calls this too)
+# → initialize project state and write the adoption record
+#   (idempotent; adopt does this too)
 
 metaensemble user-setup --layout=namespaced
 # → namespaced install; respects install-decisions.yaml
@@ -432,16 +512,34 @@ metaensemble adopt --dry-run
 #   project-state init, `.gitignore` update, active-role write, and
 #   per-agent actions without writing inspection artifacts or state.
 
+# Upgrading a project adopted with a version before 0.4.0
+metaensemble migrate --dry-run
+# → report what is there and what a migration would do; change nothing.
+metaensemble migrate
+# → snapshot the Ledger and prove the snapshot restores, bring the tables
+#   up to date, write the adoption record and an inventory of the Runs
+#   recorded so far. Safe to run twice; picks up after an interruption.
+metaensemble migrate --rollback
+# → put the snapshot back and remove what the migration added.
+
+# Snapshots of the Ledger
+metaensemble backup [-o <dir>] [--list]
+# → a checked snapshot through SQLite's backup interface.
+metaensemble restore <snapshot> [--dry-run]
+# → put a snapshot back; what is there now is snapshotted first.
+
 # Recovery — project scope
 metaensemble unadopt
 # → walk <project>/.metaensemble/backups/<ts>/ in reverse, restore
 #   converted agents from backup, strip the managed `.metaensemble/`
-#   block from the project's `.gitignore`. User-level integration
-#   (commands, hooks, statusline, vendored runtime) stays intact.
+#   block from the project's `.gitignore`, and remove the adoption
+#   record so the hooks stop acting in the folder. User-level
+#   integration (commands, hooks, statusline, vendored runtime) stays
+#   intact.
 
 metaensemble unadopt --purge-state
 # → above plus delete `<project>/.metaensemble/` entirely
-#   (Ledger, manifests, briefs, inspection outputs, backups). Before deletion,
+#   (Ledger, manifests, reports, snapshots, inspection outputs, backups). Before deletion,
 #   timestamped inspection artifacts are copied under
 #   ~/.metaensemble/archives/project-inspections/<project-slug>/<timestamp>/.
 
@@ -459,10 +557,11 @@ metaensemble user-teardown --purge-state
 #   user-layer Roles, install history, rate-limit cache)
 
 metaensemble reconcile [--older-than-minutes N] [--dry-run]
-# → write every pending sidecar older than N minutes (default 0 = all)
-#   to the Ledger as outcome=`interrupted` (or `budget_exceeded` when
-#   transcript evidence is available). Run this before any destructive
-#   cleanup so the Ledger records the work before state is removed.
+# → record every Run that has been pending for more than N minutes
+#   (default 0 = all): from its stop when one was seen, otherwise as
+#   outcome=`unknown` (or `budget_exceeded` when the transcript shows a
+#   budget kill). Use it when you know the dispatches are over, and
+#   before any destructive cleanup.
 
 # Full local rollback (project + user) — chain the two purge-state forms:
 metaensemble unadopt --purge-state          # from each adopted project
@@ -473,7 +572,7 @@ metaensemble user-teardown --purge-state    # once, from anywhere
 
 metaensemble projects
 # → list every project Claude Code has seen on this machine, with
-#   MetaEnsemble status (adopted | needs migrate | stray state | not adopted),
+#   MetaEnsemble status (adopted | needs adopt | needs migrate | stray state | not adopted),
 #   run count, and last-run timestamp. Use to see which projects you
 #   have MetaEnsemble configured in across your machine — adopt runs
 #   per-project (cd into the project and run `metaensemble adopt`)
@@ -488,6 +587,7 @@ metaensemble ledger recent --limit N      # query the Ledger
 metaensemble ledger by-executor <alias>
 metaensemble ledger by-task <task-id>
 metaensemble ledger window <window-id>
+metaensemble ledger export [-o FILE]      # every Run as JSON lines (not a backup)
 metaensemble relaunch <alias> [--full]    # print the relaunch context for an Executor
 
 metaensemble manifest validate <path>
