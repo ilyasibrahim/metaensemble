@@ -141,6 +141,17 @@ def _run_to_dict(run: Run) -> dict:
         "brief_in_path": run.brief_in_path,
         "brief_out_path": run.brief_out_path,
         "deliverable_path": run.deliverable_path,
+        # What the agent reported, what the runtime established, and what a
+        # check verified are kept apart. All null on a Run recorded before
+        # these were stored.
+        "reported_outcome": run.reported_outcome,
+        "runtime_outcome": run.runtime_outcome,
+        "verified_state": run.verified_state,
+        "end_evidence": run.end_evidence,
+        "end_exact": None if run.end_exact is None else bool(run.end_exact),
+        "tokens_source": run.tokens_source,
+        "writer_version": run.writer_version,
+        "runtime_version": run.runtime_version,
     }
 
 

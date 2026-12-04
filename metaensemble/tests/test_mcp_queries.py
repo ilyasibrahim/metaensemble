@@ -157,6 +157,9 @@ def test_recent_runs_shape_and_order(seeded):
         "tokens_in", "tokens_out", "window_id",
         "started_ts", "ended_ts", "outcome", "failure_reason",
         "brief_in_path", "brief_out_path", "deliverable_path",
+        "reported_outcome", "runtime_outcome", "verified_state",
+        "end_evidence", "end_exact", "tokens_source",
+        "writer_version", "runtime_version",
     }
     assert first["outcome"] == "ok"
 

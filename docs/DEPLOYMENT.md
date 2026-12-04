@@ -18,7 +18,7 @@ Deployment runs in two phases, and the split is the load-bearing safety property
 
 MetaEnsemble is installed *per project*: `cd` into a project's root, run `metaensemble adopt`, and that project's `.metaensemble/` is created in isolation from any other project's. Each project keeps its own Ledger, Manifests, budgets, and install decisions. The user-level layer (`~/.metaensemble/` — the vendored runtime under `runtime/` and `runtime-versions/`, converted user-layer Roles, default budgets, install records, captured runtime rate-limits feed) is shared across every project.
 
-Run `metaensemble projects` from any directory to see the full inventory: every project Claude Code has seen on this machine, with install status (installed / init-only / not installed), run count, and last-run timestamp. `metaensemble projects --prune` removes stale Claude Code registry entries whose cwd no longer exists before printing the table. The Coordinator reads only the current project's state, so day-2 commands like `/standup`, `/limits`, and `/perf` always show the project you `cd`'d into.
+Run `metaensemble projects` from any directory to see the full inventory: every project Claude Code has seen on this machine, with its status (adopted / needs migrate / stray state / not adopted), run count, and last-run timestamp. `metaensemble projects --prune` removes stale Claude Code registry entries whose cwd no longer exists before printing the table. The Coordinator reads only the current project's state, so day-2 commands like `/standup`, `/limits`, and `/perf` always show the project you `cd`'d into.
 
 ---
 
@@ -473,7 +473,7 @@ metaensemble user-teardown --purge-state    # once, from anywhere
 
 metaensemble projects
 # → list every project Claude Code has seen on this machine, with
-#   MetaEnsemble install status (installed | init-only | not installed),
+#   MetaEnsemble status (adopted | needs migrate | stray state | not adopted),
 #   run count, and last-run timestamp. Use to see which projects you
 #   have MetaEnsemble configured in across your machine — adopt runs
 #   per-project (cd into the project and run `metaensemble adopt`)

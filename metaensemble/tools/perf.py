@@ -48,16 +48,23 @@ def _hook_errors_in_window() -> list[dict]:
     return out
 
 
-def _is_reconciled_stale_sidecar(run) -> bool:
+def _end_not_observed(run) -> bool:
+    """True when the Run's `ended_ts` is not the moment the Run ended.
+
+    A Run whose end was not seen is recorded with "ended by", the moment it
+    was closed, which can be days after the work stopped. Runs recorded by
+    earlier versions carry the same thing as a reconciled stale sidecar.
+    """
+    if getattr(run, "end_exact", None) == 0:
+        return True
     reason = (getattr(run, "failure_reason", None) or "").lower()
     return "stale sidecar reconciled" in reason
 
 
 def _run_latency_ms(run) -> float | None:
-    # A reconciled stale sidecar's ended_ts is the reconciliation time, not
-    # the model-run completion time. Including it in latency turns crash
-    # recovery age into "performance" and produces multi-day p95 values.
-    if _is_reconciled_stale_sidecar(run):
+    # Counting such a Run would turn the age of an unobserved end into
+    # "performance" and produce multi-day p95 values.
+    if _end_not_observed(run):
         return None
     try:
         start = datetime.fromisoformat(run.started_ts)
@@ -74,7 +81,7 @@ def render() -> str:
     runs = ledger.get_recent_runs(limit=500, since=since)
     ledger.close()
 
-    latency_skipped = sum(1 for r in runs if _is_reconciled_stale_sidecar(r))
+    latency_skipped = sum(1 for r in runs if _end_not_observed(r))
     latencies = [v for v in (_run_latency_ms(r) for r in runs) if v is not None and v >= 0]
     errors = _hook_errors_in_window()
     error_kinds: dict[str, int] = {}
@@ -96,8 +103,8 @@ def render() -> str:
         lines.append("- Latency: insufficient timing data")
     if latency_skipped:
         lines.append(
-            f"- Latency exclusions: {latency_skipped} stale reconciled "
-            "sidecar run(s) excluded from latency aggregates"
+            f"- Latency exclusions: {latency_skipped} Run(s) whose end was not "
+            "observed are left out of the latency figures"
         )
 
     by_outcome: dict[str, int] = {}
@@ -106,6 +113,13 @@ def render() -> str:
     if by_outcome:
         outcome_str = ", ".join(f"{k}: {v}" for k, v in sorted(by_outcome.items()))
         lines.append(f"- Outcomes: {outcome_str}")
+        ok_runs = [r for r in runs if r.outcome == "ok"]
+        if ok_runs:
+            verified = sum(1 for r in ok_runs if r.verified_state == "verified")
+            lines.append(
+                f"- Of the {len(ok_runs)} `ok` Run(s): {verified} verified by the quality gate, "
+                f"{len(ok_runs) - verified} as reported"
+            )
 
     # The "failed-run waste" metric is the gross tokens consumed by runs
     # whose outcome was not `ok` — surfaces reliability and cost together

@@ -856,11 +856,13 @@ class NearbyState:
     complete: bool                      # False when the search stopped at its limit
 
 
-def find_nearby_state(project_root: Path, *, home: Path | None = None) -> NearbyState:
+def find_nearby_state(project_root: Path, *, home: Path | None = None,
+                      look_inside: bool = True) -> NearbyState:
     """State folders around a project that are not the project's own.
 
     Looks inside the project, at every folder above it, and at the folders the
-    runtime has run sessions in. Reads only.
+    runtime has run sessions in. Reads only. With `look_inside` off the folder
+    is only a place to look up from, and the folder itself is included.
     """
     project_root = Path(project_root).resolve(strict=False)
     home = (home or Path.home()).resolve(strict=False)
@@ -870,7 +872,7 @@ def find_nearby_state(project_root: Path, *, home: Path | None = None) -> Nearby
     # Inside the project.
     visited = 0
     complete = True
-    for current, dirnames, _filenames in os.walk(project_root):
+    for current, dirnames, _filenames in (os.walk(project_root) if look_inside else ()):
         visited += 1
         if visited > _WALK_LIMIT:
             complete = False
@@ -889,8 +891,11 @@ def find_nearby_state(project_root: Path, *, home: Path | None = None) -> Nearby
                 strays[here] = _stray_at(here, "inside this project")
 
     # Above the project.
-    for parent in project_root.parents:
+    for parent in ((project_root, *project_root.parents) if not look_inside else project_root.parents):
         if parent == Path(parent.anchor):
+            continue
+        if not look_inside and has_legacy_adoption(parent):
+            legacy.append(parent)
             continue
         if _holds_stray_state(parent, home):
             where = "the home directory" if _is_user_level_dir(parent, home) else "above this project"
@@ -898,7 +903,7 @@ def find_nearby_state(project_root: Path, *, home: Path | None = None) -> Nearby
 
     # Wherever else the runtime has run a session.
     for folder in _session_folders(home):
-        if folder == project_root or folder in strays:
+        if (look_inside and folder == project_root) or folder in strays:
             continue
         try:
             if has_legacy_adoption(folder):
@@ -947,23 +952,29 @@ class MarkerFacts:
     total: int
     for_this_project: tuple[Path, ...]
     project_gone: tuple[Path, ...]
+    project_adopted: tuple[Path, ...] = ()
 
     @property
     def removable(self) -> tuple[Path, ...]:
-        return tuple(sorted(set(self.for_this_project) | set(self.project_gone)))
+        return tuple(sorted(
+            set(self.for_this_project) | set(self.project_gone) | set(self.project_adopted)
+        ))
 
 
-def read_marker_facts(project_root: Path, *, home: Path | None = None) -> MarkerFacts:
+def read_marker_facts(project_root: Path | None = None, *, home: Path | None = None) -> MarkerFacts:
     """Dispatch markers left by earlier releases, and which of them are dead.
 
-    A marker is dead when the project it points at is this one, which is
-    leaving the release that read markers, or no longer exists.
+    Releases before 0.4.0 read a marker as "a dispatch is active". This one
+    reads none. A marker is dead when the project it points at no longer
+    exists, has adopted this release, or is the one being migrated to it. A
+    marker for a project still on an earlier release is left alone.
     """
     from metaensemble.lib.file_events import leftover_marker_paths
 
-    project_root = Path(project_root).resolve(strict=False)
+    project_root = Path(project_root).resolve(strict=False) if project_root is not None else None
     mine: list[Path] = []
     gone: list[Path] = []
+    adopted: list[Path] = []
     paths = leftover_marker_paths(home)
     for path in paths:
         data = _read_json(path) or {}
@@ -974,11 +985,16 @@ def read_marker_facts(project_root: Path, *, home: Path | None = None) -> Marker
         if not raw:
             continue
         pointed = Path(raw).resolve(strict=False)
-        if pointed == project_root:
+        if project_root is not None and pointed == project_root:
             mine.append(path)
         elif not pointed.exists():
             gone.append(path)
-    return MarkerFacts(total=len(paths), for_this_project=tuple(mine), project_gone=tuple(gone))
+        elif is_adopted(pointed):
+            adopted.append(path)
+    return MarkerFacts(
+        total=len(paths), for_this_project=tuple(mine), project_gone=tuple(gone),
+        project_adopted=tuple(adopted),
+    )
 
 
 @dataclass(frozen=True)

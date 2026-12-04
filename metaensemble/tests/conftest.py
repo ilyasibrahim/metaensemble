@@ -47,6 +47,10 @@ def isolated_home(tmp_path_factory, monkeypatch):
     home = tmp_path_factory.mktemp("isolated-home")
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("USERPROFILE", str(home))
+    # The project a command acts for can be named in the environment. A test
+    # run started from inside a session must not inherit that session's.
+    monkeypatch.delenv("CLAUDE_PROJECT_DIR", raising=False)
+    monkeypatch.delenv("METAENSEMBLE_STATE_DIR", raising=False)
     hook_log = home / ".metaensemble" / "hooks" / "log.jsonl"
     monkeypatch.setattr(hooks_common, "hooks_log_path", lambda: hook_log)
     return home

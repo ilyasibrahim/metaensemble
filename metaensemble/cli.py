@@ -179,12 +179,7 @@ def cmd_setup(args: argparse.Namespace, input_fn=input) -> int:
     for i, p in enumerate(projects, start=1):
         available = p.path.exists()
         mark = "[installable]" if available else "[unavailable]"
-        if p.has_metaensemble_dir:
-            status = "installed"
-        elif available:
-            status = "not installed"
-        else:
-            status = "directory missing"
+        status = p.status if available else "directory missing"
         run_summary = (
             f"{p.run_count} run(s)"
             + (f", last {p.last_run_ts}" if p.last_run_ts else "")

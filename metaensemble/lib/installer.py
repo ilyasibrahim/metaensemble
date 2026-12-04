@@ -3908,6 +3908,10 @@ class DiscoveredProject:
     has_ledger_db: bool
     run_count: int = 0
     last_run_ts: str | None = None
+    # `adopted`: has an adoption record. `needs migrate`: adopted by a version
+    # before 0.4.0. `stray state`: a state folder and nothing that says the
+    # folder was adopted. `not adopted`: none of these.
+    status: str = "not adopted"
 
 
 def _cwd_from_runtime_project_dir(proj_dir: Path) -> Path | None:
@@ -3977,12 +3981,16 @@ def discover_projects(home: Path | None = None) -> list[DiscoveredProject]:
         last_run_ts: str | None = None
         if has_ledger:
             try:
-                import sqlite3
-                conn = sqlite3.connect(str(ledger))
-                row = conn.execute(
-                    "SELECT COUNT(*), MAX(ended_ts) FROM runs"
-                ).fetchone()
-                conn.close()
+                # Read without leaving SQLite side files: a folder listed here
+                # may never have adopted the framework.
+                from contextlib import closing
+
+                from metaensemble.lib.migration import _connect_readonly
+
+                with closing(_connect_readonly(ledger, leave_no_trace=True)) as conn:
+                    row = conn.execute(
+                        "SELECT COUNT(*), MAX(ended_ts) FROM runs"
+                    ).fetchone()
                 run_count = int(row[0]) if row and row[0] is not None else 0
                 last_run_ts = row[1] if row and row[1] else None
             except Exception:  # nosec B110
@@ -3995,6 +4003,7 @@ def discover_projects(home: Path | None = None) -> list[DiscoveredProject]:
             has_ledger_db=has_ledger,
             run_count=run_count,
             last_run_ts=last_run_ts,
+            status=_adoption_status(path),
         ))
 
     out.sort(key=lambda p: (p.last_run_ts or "", p.run_count), reverse=True)
@@ -4019,6 +4028,22 @@ def prune_missing_projects(home: Path | None = None) -> list[Path]:
     return removed
 
 
+def _adoption_status(path: Path) -> str:
+    """How a folder stands with respect to adoption. Reads only."""
+    from metaensemble.lib.project import has_legacy_adoption, is_adopted
+
+    try:
+        if is_adopted(path):
+            return "adopted"
+        if has_legacy_adoption(path):
+            return "needs migrate"
+        if (path / ".metaensemble" / "state").is_dir():
+            return "stray state"
+    except OSError:
+        pass
+    return "not adopted"
+
+
 def render_projects(projects: list[DiscoveredProject]) -> str:
     """Markdown rendering for the `metaensemble projects` CLI."""
     if not projects:
@@ -4031,24 +4056,29 @@ def render_projects(projects: list[DiscoveredProject]) -> str:
     lines = [
         "## MetaEnsemble projects",
         "",
-        "Every project Claude Code has seen, with MetaEnsemble install status. "
-        "Run `metaensemble setup` for the interactive wizard, or `cd <path>` "
-        "then `metaensemble adopt` to register a specific project; per-project "
-        "state stays isolated under `<path>/.metaensemble/`.",
+        "Every folder Claude Code has run a session in, and how it stands with "
+        "MetaEnsemble. Run `metaensemble setup` for the interactive wizard, or "
+        "`cd <path>` then `metaensemble adopt` to adopt a specific project; "
+        "per-project state stays under `<path>/.metaensemble/`.",
         "",
         "| Status | Runs | Last run | Path |",
         "|---|---|---|---|",
     ]
+    seen: set[str] = set()
     for p in projects:
-        if p.has_ledger_db:
-            status = "installed"
-        elif p.has_metaensemble_dir:
-            status = "init-only"
-        else:
-            status = "not installed"
+        seen.add(p.status)
         last = p.last_run_ts[:19] if p.last_run_ts else "—"
         runs = str(p.run_count) if p.has_ledger_db else "—"
-        lines.append(f"| {status} | {runs} | {last} | `{p.path}` |")
+        lines.append(f"| {p.status} | {runs} | {last} | `{p.path}` |")
+    notes = {
+        "needs migrate": "`needs migrate`: adopted by an earlier version. Nothing is recorded there "
+                         "until you run `metaensemble migrate` in it.",
+        "stray state": "`stray state`: a state folder in a place that never adopted the framework. "
+                       "The hooks do not act there. `metaensemble doctor` says what can be done with it.",
+    }
+    for status, note in notes.items():
+        if status in seen:
+            lines.extend(["", note])
     return "\n".join(lines)
 
 

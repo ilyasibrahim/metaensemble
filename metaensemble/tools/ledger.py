@@ -24,7 +24,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent))
 from metaensemble.hooks._common import (  # noqa: E402
     db_path,
     migration_sql,
+    state_dir,
 )
+from metaensemble.lib.continuity import REPORTED_LEGEND, outcome_label, pending_line  # noqa: E402
 from metaensemble.lib.ledger import Ledger, Run  # noqa: E402
 
 
@@ -43,14 +45,20 @@ def _format_runs(runs: list[Run]) -> str:
             f"| {r.model} "
             f"| {r.tokens_in:,} / {r.tokens_out:,} "
             f"| {r.window_id} "
-            f"| {r.outcome} |"
+            f"| {outcome_label(r)} |"
         )
+    if any(r.outcome == "ok" and r.verified_state != "verified" for r in runs):
+        lines.extend(["", REPORTED_LEGEND])
     return "\n".join(lines)
 
 
 def _cmd_recent(ledger: Ledger, args) -> str:
     runs = ledger.get_recent_runs(limit=args.limit)
-    return f"## Recent runs (limit {args.limit})\n\n" + _format_runs(runs)
+    out = f"## Recent runs (limit {args.limit})\n\n" + _format_runs(runs)
+    pending = pending_line(state_dir())
+    if pending:
+        out += f"\n\n{pending}"
+    return out
 
 
 def _cmd_by_executor(ledger: Ledger, args) -> str:

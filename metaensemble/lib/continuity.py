@@ -38,6 +38,39 @@ def outcome_label(run: Run) -> str:
     return run.outcome
 
 
+REPORTED_LEGEND = "`ok (reported)`: the agent reported success and no check verified it."
+
+
+def outcome_mix(runs: list[Run]) -> str:
+    """Runs counted by outcome label, most frequent first."""
+    counts: dict[str, int] = {}
+    for run in runs:
+        label = outcome_label(run)
+        counts[label] = counts.get(label, 0) + 1
+    return ", ".join(f"{label} {count}" for label, count in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0])))
+
+
+def pending_line(state_dir: Path) -> str | None:
+    """One line about dispatches that are not in the Ledger yet, or None.
+
+    A Run is written once there is evidence of how it ended. Until then it is
+    pending, and no list of recorded Runs shows it.
+    """
+    from metaensemble.lib.sidecar import iter_pending
+
+    try:
+        pending = iter_pending(Path(state_dir))
+    except OSError:
+        return None
+    if not pending:
+        return None
+    stopped = sum(1 for p in pending if isinstance((p.extra or {}).get("stop"), dict))
+    line = f"{len(pending)} Run(s) dispatched and not yet recorded: how they ended has not been observed"
+    if stopped:
+        line += f" ({stopped} seen to stop, written at the next turn end)"
+    return line + "."
+
+
 def report_path(run: Run, project_root: Path | None = None) -> str | None:
     """The Run's saved output, if it still exists."""
     path = run.deliverable_path

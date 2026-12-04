@@ -196,5 +196,105 @@ def test_perf_excludes_stale_reconciled_sidecars_from_latency(state_root):
     code, out, _ = _invoke_module("metaensemble.tools.perf", state_root)
     assert code == 0
     assert "p50 30000ms" in out
-    assert "stale reconciled sidecar" in out
+    assert "1 Run(s) whose end was not observed are left out of the latency figures" in out
     assert "172800" not in out
+
+
+# --- Reported, verified, pending -------------------------------------------
+
+
+def _seed_mixed(state_root: Path) -> str:
+    """One verified success, one reported success, one Run whose end was not
+    seen (closed three days after it started), and one dispatch still pending."""
+    import json
+
+    state_root.mkdir(parents=True, exist_ok=True)
+    ledger = Ledger(db_path=state_root / "department.db")
+    ledger.initialize(MIGRATION_PATH.read_text())
+    now_dt = datetime.now(timezone.utc)
+    now = now_dt.isoformat()
+    ledger.ensure_role(role_id="backend", version="1.0.0", spec_path="roles/backend.md", model_tier="sonnet")
+    executor_id = str(uuid7())
+    alias = make_alias("be", uuid7())
+    ledger.upsert_executor(Executor(
+        executor_id=executor_id, alias=alias, role_id="backend", parent_executor_id=None,
+        created_ts=now, last_seen_ts=now, status="active",
+    ))
+    ledger.ensure_task(task_id="test-task", task_type="test", status="open")
+    from metaensemble.hooks._common import current_window_id
+
+    def run(outcome: str, *, started: datetime, ended: datetime, **more) -> None:
+        ledger.append_run(Run(
+            run_id=str(uuid7()), executor_id=executor_id, task_id="test-task", model="sonnet",
+            tokens_in=200, tokens_out=100, window_id=current_window_id(),
+            started_ts=started.isoformat(), ended_ts=ended.isoformat(), outcome=outcome, **more,
+        ))
+
+    run("ok", started=now_dt - timedelta(minutes=30), ended=now_dt - timedelta(minutes=29),
+        reported_outcome="ok", runtime_outcome="completed", verified_state="verified",
+        end_evidence="tool_result", end_exact=1)
+    run("ok", started=now_dt - timedelta(minutes=20), ended=now_dt - timedelta(minutes=18),
+        reported_outcome="ok", runtime_outcome="completed", verified_state="not_run",
+        end_evidence="tool_result", end_exact=1)
+    run("unknown", started=now_dt - timedelta(days=3), ended=now_dt - timedelta(minutes=5),
+        runtime_outcome="ended_unobserved", verified_state="not_run", end_evidence="horizon", end_exact=0,
+        failure_reason="no evidence of how the Run ended")
+    ledger.close()
+
+    pending = state_root / "pending"
+    pending.mkdir()
+    (pending / "run-pending.json").write_text(json.dumps({
+        "run_id": "run-pending", "session_id": "sess-1", "executor_id": executor_id, "task_id": "test-task",
+        "role_id": "backend", "model_tier": "sonnet", "started_ts": now, "window_id": current_window_id(),
+        "estimated_tokens_in": 10,
+    }))
+    return alias
+
+
+def test_recent_runs_tell_reported_success_from_verified(state_root):
+    _seed_mixed(state_root)
+    code, out, _ = _invoke_module("metaensemble.tools.ledger", state_root, "recent")
+    assert code == 0
+    assert "| ok (verified) |" in out and "| ok (reported) |" in out and "| unknown |" in out
+    assert "the agent reported success and no check verified it" in out
+    assert "1 Run(s) dispatched and not yet recorded" in out
+
+
+def test_a_ledger_of_verified_runs_needs_no_legend(state_root):
+    _seed(state_root, runs=1)
+    with_reported = _invoke_module("metaensemble.tools.ledger", state_root, "recent")[1]
+    assert "no check verified it" in with_reported      # a Run with no verified state is as reported
+
+    ledger = Ledger(db_path=state_root / "department.db")
+    ledger._conn.execute("UPDATE runs SET verified_state = 'verified'")
+    ledger._conn.commit()
+    ledger.close()
+    all_verified = _invoke_module("metaensemble.tools.ledger", state_root, "recent")[1]
+    assert "ok (verified)" in all_verified and "no check verified it" not in all_verified
+
+
+def test_executors_standup_and_stats_say_how_far_runs_were_verified(state_root):
+    alias = _seed_mixed(state_root)
+
+    executors = _invoke_module("metaensemble.tools.executors", state_root)[1]
+    assert alias in executors and "(unknown)" in executors      # its most recently ended Run
+
+    standup = _invoke_module("metaensemble.tools.standup", state_root)[1]
+    assert "- Runs recorded: 3" in standup
+    assert "By outcome: " in standup and "ok (verified) 1" in standup and "ok (reported) 1" in standup
+    assert "- Pending: 1 Run(s) dispatched and not yet recorded" in standup
+
+    stats = _invoke_module("metaensemble.tools.stats", state_root)[1]
+    assert "Of the 2 `ok` Run(s): 1 verified by the quality gate, 1 as reported" in stats
+
+
+def test_perf_leaves_out_runs_whose_end_was_not_observed(state_root):
+    """Three days between start and "ended by" is not a three-day Run."""
+    _seed_mixed(state_root)
+    code, out, _ = _invoke_module("metaensemble.tools.perf", state_root)
+    assert code == 0
+    assert "1 Run(s) whose end was not observed are left out of the latency figures" in out
+    assert "Of the 2 `ok` Run(s): 1 verified by the quality gate, 1 as reported" in out
+    latency = next(line for line in out.splitlines() if line.startswith("- Latency: p50"))
+    p95_ms = float(latency.split("p95 ")[1].split("ms")[0])
+    assert p95_ms <= 3 * 60 * 1000, latency

@@ -15,6 +15,7 @@ from metaensemble.hooks._common import (  # noqa: E402
     db_path,
     migration_sql,
 )
+from metaensemble.lib.continuity import outcome_label  # noqa: E402
 from metaensemble.lib.ledger import Ledger  # noqa: E402
 
 
@@ -41,7 +42,7 @@ def render() -> str:
     for e in executors:
         last_runs = ledger.get_runs_by_executor(e.executor_id, limit=1)
         last_run = (
-            f"`{last_runs[0].run_id[:8]}...` ({last_runs[0].outcome})"
+            f"`{last_runs[0].run_id[:8]}...` ({outcome_label(last_runs[0])})"
             if last_runs else "—"
         )
         lines.append(

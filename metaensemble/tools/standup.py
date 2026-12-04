@@ -18,6 +18,7 @@ from metaensemble.hooks._common import (  # noqa: E402
     migration_sql,
 )
 from metaensemble.lib.config import effective_capacity_tokens, load_budget_config  # noqa: E402
+from metaensemble.lib.continuity import outcome_mix, pending_line  # noqa: E402
 from metaensemble.lib.ledger import Ledger  # noqa: E402
 from metaensemble.lib.native_state import (  # noqa: E402
     SevenDayLine,
@@ -118,6 +119,7 @@ def render() -> str:
             alias_by_id[executor_id] = executor.alias
 
     ledger.close()
+    still_pending = pending_line(db_path().parent)
 
     lines = [
         "## Standup",
@@ -154,7 +156,11 @@ def render() -> str:
         )
     lines.append("")
     lines.append("### Last 24 hours")
-    lines.append(f"- Runs completed: {len(recent_24h)}")
+    lines.append(f"- Runs recorded: {len(recent_24h)}")
+    if recent_24h:
+        lines.append(f"  - By outcome: {outcome_mix(recent_24h)}")
+    if still_pending:
+        lines.append(f"- Pending: {still_pending}")
     lines.append(f"- Distinct Executors active: {len({r.executor_id for r in recent_24h})}")
     if top_burners:
         lines.append("- Top token consumers (dispatched Executors only):")

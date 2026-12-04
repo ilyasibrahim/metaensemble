@@ -40,6 +40,18 @@ def _kib(size_bytes: int) -> str:
     return f"{size_bytes / 1024:,.1f} KiB"
 
 
+def _verification_lines(counts: dict[str, int]) -> list[str]:
+    """How far the `ok` Runs were verified. Empty when there are none."""
+    total = sum(counts.values())
+    if not total:
+        return []
+    verified = counts.get("verified", 0)
+    return [
+        f"- Of the {total} `ok` Run(s): {verified} verified by the quality gate, "
+        f"{total - verified} as reported (no check ran, or it did not pass)"
+    ]
+
+
 def render() -> str:
     ledger = Ledger(db_path=db_path())
     ledger.initialize(migration_sql())
@@ -53,6 +65,7 @@ def render() -> str:
             "(no Runs recorded yet — dispatch a Task and check back)"
         )
 
+    ok_verification = ledger.get_ok_verification_counts()
     top_executors = ledger.get_executor_run_counts(limit=TOP_EXECUTOR_LIMIT)
     window_id = current_window_id()
     window_burn = ledger.get_window_burn(window_id)
@@ -77,6 +90,7 @@ def render() -> str:
         "",
         f"- Runs recorded: {total_runs}",
         f"- Outcome mix: {mix}",
+        *_verification_lines(ok_verification),
         "",
         "### Footprint",
         "",

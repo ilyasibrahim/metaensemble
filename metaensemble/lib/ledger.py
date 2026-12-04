@@ -778,6 +778,21 @@ class Ledger:
         ).fetchall()
         return {row["outcome"]: int(row["cnt"]) for row in rows}
 
+    def get_ok_verification_counts(self) -> dict[str, int]:
+        """O(N) single-pass aggregate over runs, like `get_outcome_counts`.
+
+        For Runs whose outcome is `ok`: how many the quality gate verified,
+        and how many are as the agent reported them. The result has at most
+        four keys (the verified states), so it never grows with the Ledger.
+        A Run from before the verified state was recorded counts as
+        `not_run`. Principal-invoked stats surface only.
+        """
+        rows = self._conn.execute(
+            "SELECT COALESCE(verified_state, 'not_run') AS state, COUNT(*) AS cnt "
+            "FROM runs WHERE outcome = 'ok' GROUP BY state"
+        ).fetchall()
+        return {row["state"]: int(row["cnt"]) for row in rows}
+
     def get_executor_run_counts(self, limit: int = 5) -> list[ExecutorRunCount]:
         """O(N + E log E) using idx_runs_executor; E = distinct Executors.
 
