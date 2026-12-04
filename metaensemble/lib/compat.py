@@ -1,9 +1,15 @@
 """Which runtime versions this release was tested on.
 
 The hooks read events the runtime sends: the order they arrive in and the
-fields they carry. Those were observed on the versions listed here. On another
-version the hooks still run. Where an event does not carry what they read, a
-Run is recorded as `unknown` and nothing is guessed.
+fields they carry. Those were observed on the versions listed here.
+
+Support is decided by what an event carries, not by the version number. On a
+version that is not listed the hooks run exactly the same way: an event that
+carries the fields they read is recorded as on a tested version, and a Run
+whose events lack one is recorded as `unknown`, with nothing guessed. A
+version is never refused, and never recorded more cautiously only because it
+is new. Every Run records the runtime version that produced it, and
+`metaensemble doctor` shows that version against this list.
 """
 from __future__ import annotations
 

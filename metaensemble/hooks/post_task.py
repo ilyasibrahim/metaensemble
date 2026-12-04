@@ -14,7 +14,9 @@ Handles three things the runtime reports after a dispatch:
   pending Run of the subagent that made the call.
 
 The result finds its Run by `tool_use_id`. It is never matched to "the newest
-pending Run of the session": two dispatches in flight would swap results.
+pending Run of the session": two dispatches in flight would swap results. A
+result whose id matches no pending Run is not given to another one: either
+its Run is already recorded, and this is a second delivery, or it is logged.
 
 Hook contract:
 - Stdin: agent runtime payload
@@ -40,6 +42,8 @@ from metaensemble.lib.ledger import RUNTIME_COMPLETED, RUNTIME_FAILED  # noqa: E
 from metaensemble.lib.lifecycle import (  # noqa: E402
     END_TOOL_FAILURE,
     END_TOOL_RESULT,
+    SOURCE_ERROR,
+    SOURCE_RESULT,
     Evidence,
     bind_agent,
     candidate_state_dirs,
@@ -59,13 +63,20 @@ HANDBACK_TOOL = "SubagentHandback"
 def _find_pending(dirs, payload: dict, session_id: str):
     """The pending Run this result belongs to, or None when it cannot be told.
 
-    By `tool_use_id` first. A runtime that sends none is matched by the
-    dispatch's own prompt and Role, and failing that only when the session has
-    exactly one dispatch waiting. Nothing is guessed beyond that.
+    A result that carries a `tool_use_id` belongs to the pending Run with that
+    id and to no other. If none has it, the answer is None: the result is a
+    second delivery of one already recorded, or it is not ours. It is never
+    handed to another dispatch that happens to be waiting.
+
+    Only a runtime that sends no id at all is matched another way, and only
+    when the match is the only one possible: the single waiting dispatch with
+    the same prompt and Role, or, when the result carries no prompt to compare,
+    the single dispatch waiting. Without an id a second delivery cannot be
+    recognized, which is why this path is kept this narrow.
     """
-    found = find_by_tool_use(dirs, payload.get("tool_use_id"))
-    if found is not None:
-        return found
+    tool_use_id = payload.get("tool_use_id")
+    if tool_use_id:
+        return find_by_tool_use(dirs, tool_use_id)
     waiting = [
         (state_dir, pending)
         for state_dir, pending in session_pendings(dirs, session_id)
@@ -80,20 +91,23 @@ def _find_pending(dirs, payload: dict, session_id: str):
             if (pending.extra or {}).get("tool_prompt_sha256") == fingerprint
             and (not role or pending.role_id == role)
         ]
-        if len(same) == 1:
-            return same[0]
-    if len(waiting) == 1:
-        return waiting[0]
-    return None
+        return same[0] if len(same) == 1 else None
+    return waiting[0] if len(waiting) == 1 else None
 
 
 def _already_recorded(dirs, payload: dict) -> bool:
-    """True when the Run this result belongs to is already in the Ledger."""
+    """True when the Run this result belongs to is already in the Ledger.
+
+    Recognized by the dispatch call's own id, which every recorded Run keeps,
+    and so whatever shape the result has: a completed result, a failure, or an
+    older runtime's result that names no agent. The agent id is a second way.
+    """
+    tool_use_id = payload.get("tool_use_id")
     response = payload.get("tool_response")
     if response is None:
         response = payload.get("tool_output")
     agent_id = response.get("agentId") if isinstance(response, dict) else None
-    if not agent_id:
+    if not tool_use_id and not agent_id:
         return False
     from metaensemble.lib.ledger import Ledger, canonical_migration_sql
 
@@ -105,7 +119,9 @@ def _already_recorded(dirs, payload: dict) -> bool:
             ledger = Ledger(db_path=db)
             try:
                 ledger.initialize(canonical_migration_sql())
-                if ledger.run_exists_for_agent(str(agent_id)):
+                if tool_use_id and ledger.run_exists_for_tool_use(str(tool_use_id)):
+                    return True
+                if agent_id and ledger.run_exists_for_agent(str(agent_id)):
                     return True
             finally:
                 ledger.close()
@@ -121,7 +137,7 @@ def _handback(payload: dict) -> int:
     dirs = candidate_state_dirs(ctx.state_dir if ctx else None, session_id)
     tool_input = payload.get("tool_input") if isinstance(payload.get("tool_input"), dict) else {}
     try:
-        record_report(dirs, payload.get("agent_id"), tool_input.get("message"))
+        record_report(dirs, payload.get("agent_id"), tool_input.get("message"), session_id=session_id)
     except Exception as exc:
         log_error("handback-record-failed", str(exc), {"agent_id": payload.get("agent_id")})
     emit({"continue": True})
@@ -199,6 +215,7 @@ def _run() -> int:
             ended_ts=now,
             end_exact=True,
             report_text=str(payload.get("error") or ""),
+            report_source=SOURCE_ERROR,
             agent_id=agent_id,
             parent_transcript=parent_transcript,
             session_id=session_id,
@@ -212,6 +229,7 @@ def _run() -> int:
             ended_ts=now,
             end_exact=True,
             report_text=coerce_to_text(response),
+            report_source=SOURCE_RESULT,
             result=result,
             agent_id=agent_id,
             parent_transcript=parent_transcript,

@@ -166,7 +166,7 @@ Open your agent runtime in your project directory. Before you type anything, you
 - Active Executors (last 7 days): 0
 ```
 
-If an earlier session left dispatches behind, you may also see one of two lines. `- Recorded 1 Run(s) left by earlier sessions` means a Run that was seen to stop has now been written to the Ledger. `- Unresolved Runs from earlier sessions: 1, oldest 3h` means a dispatch has no evidence yet of how it ended: it may still be running in another session, or its session may have died (`kill -9`, a crash). MetaEnsemble does not guess. It leaves the Run pending and records it as `unknown` after seven days. If you know it is over, `metaensemble reconcile` records it now; see [recovery](#when-something-feels-off).
+If an earlier session left dispatches behind, you may also see `- Unresolved Runs from earlier sessions: 1, oldest 3h`. It means a dispatch has not been confirmed to have ended: it may still be running in another window, or its session may have died (`kill -9`, a crash). Opening a new session tells MetaEnsemble nothing about that, so it does not guess. It leaves the Run pending. If you know it is over, `metaensemble reconcile` records it now, from its last report when it had one; see [recovery](#when-something-feels-off). After seven days the same happens by itself, and the digest then says `- Recorded 1 Run(s) left by earlier sessions, with no word of them inside the horizon`.
 
 If you open a session in a project that was adopted with a version before 0.4.0, the digest says so and names the command to run: `metaensemble migrate`. Until then nothing is recorded there.
 
@@ -308,7 +308,7 @@ Ad-hoc queries against the Run log. Subcommands:
 
 The other commands cover the common questions; `/ledger` is for when you have something specific in mind. A common reason to use it after install: `/ledger recent --limit 10` as a quick sanity check that MetaEnsemble has actually been logging Runs — if the list is empty, nothing has been dispatched in this project yet and the engagement section above explains why.
 
-Read the Outcome column literally. `ok (verified)` means every enabled check ran and passed. `ok (reported)` means the Executor said it succeeded and no check backed that. `unknown` means the Run ended and nothing showed how. Below the table, a line says how many dispatches are still pending and so not in the Ledger yet.
+Read the Outcome column literally. `ok (verified)` means every enabled check ran and passed. `ok (reported)` means the Executor said it succeeded and no check backed that. `unknown` means the Run ended and nothing showed how. Token figures are totals for the whole Run, read from the subagent's own transcript. Below the table, a line says how many dispatches are still pending and so not in the Ledger yet.
 
 ### Tier 3 — commands for diagnosis
 

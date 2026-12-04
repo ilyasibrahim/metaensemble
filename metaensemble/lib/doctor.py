@@ -1583,11 +1583,11 @@ def check_pending_sidecar_hygiene(
         )
     if stale:
         remediation_parts.append(
-            "A Run stays pending until there is evidence of how it ended, and is "
-            "recorded as `unknown` after the horizon (seven days by default). If "
-            "you know these are over, run `metaensemble reconcile` from the "
-            "project root to record them now. If they keep appearing, check C2 "
-            "(hook wiring)."
+            "A Run stays pending until its end is confirmed, and is closed after "
+            "the horizon (seven days by default): from its last report when it "
+            "was seen to stop, otherwise as `unknown`. If you know these are "
+            "over, run `metaensemble reconcile` from the project root to record "
+            "them now. If they keep appearing, check C2 (hook wiring)."
         )
     if unreadable:
         remediation_parts.append(

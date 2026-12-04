@@ -121,6 +121,7 @@ class Run:
     runtime_version: str | None = None     # runtime version that produced the Run
     agent_id: str | None = None            # the runtime's id for the subagent
     session_id: str | None = None          # the session that dispatched it
+    tool_use_id: str | None = None         # the runtime's id for the dispatch call itself
 
 
 _RUN_COLUMNS: tuple[str, ...] = tuple(f.name for f in fields(Run))
@@ -243,7 +244,7 @@ _OPTIONAL_TEXT_RUN_FIELDS = (
     "brief_in_path", "brief_out_path", "deliverable_path", "failure_reason",
     "quality_state", "role_version", "requested_model_tier", "model_source",
     "reported_outcome", "runtime_outcome", "verified_state", "end_evidence",
-    "tokens_source", "writer_version", "runtime_version", "agent_id", "session_id",
+    "tokens_source", "writer_version", "runtime_version", "agent_id", "session_id", "tool_use_id",
 )
 _JSON_TEXT_RUN_FIELDS = (
     "quality_findings_json", "deliverable_ref_json", "files_touched_json",
@@ -444,6 +445,7 @@ class Ledger:
         ("runs", "runtime_version", "TEXT"),
         ("runs", "agent_id", "TEXT"),
         ("runs", "session_id", "TEXT"),
+        ("runs", "tool_use_id", "TEXT"),
     )
 
     # Indexes on columns that were added after 001_init.sql. They cannot live
@@ -451,6 +453,7 @@ class Ledger:
     # Each entry is (index_name, table, column).
     _LATE_INDEXES: tuple[tuple[str, str, str], ...] = (
         ("idx_runs_agent", "runs", "agent_id"),
+        ("idx_runs_tool_use", "runs", "tool_use_id"),
     )
 
     def _create_late_indexes(self) -> None:
@@ -613,6 +616,15 @@ class Ledger:
         this agent is already recorded."""
         cur = self._conn.execute(
             "SELECT 1 FROM runs WHERE agent_id = ? LIMIT 1", (agent_id,)
+        )
+        return cur.fetchone() is not None
+
+    def run_exists_for_tool_use(self, tool_use_id: str) -> bool:
+        """O(log N) using idx_runs_tool_use. True when the dispatch call with this
+        id already has its Run. This is how a result that is delivered a second
+        time is recognized, whatever shape the result has."""
+        cur = self._conn.execute(
+            "SELECT 1 FROM runs WHERE tool_use_id = ? LIMIT 1", (tool_use_id,)
         )
         return cur.fetchone() is not None
 

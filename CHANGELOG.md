@@ -38,19 +38,21 @@ Every change in behavior is listed here.
 
 **What it records**
 
-- **A Run is written once, on evidence of how it ended,** and the row says which evidence: the dispatch's own result; a runtime-reported failure; a background agent's stop once the runtime no longer lists it; the runtime no longer listing it with no stop seen; the turn ending with no result; the session being seen to end; nothing observed for seven days; or `metaensemble reconcile`. The same record results whatever order the events are handled in.
-- **`SubagentStop` no longer writes the Run.** A stop is an attempt that another hook can block. It is stored, and the Run is written when the runtime stops listing the agent.
+- **A Run is written once, on evidence of how it ended,** and the row says which evidence: the dispatch's own result; a runtime-reported failure; a background agent's stop once the runtime no longer lists it; the runtime no longer listing it with no stop seen; the turn ending with no result; the session being seen to end; nothing confirmed for seven days; or `metaensemble reconcile`. The same record results whatever order the events are handled in.
+- **`SubagentStop` no longer writes the Run.** A stop is an attempt that another hook can block. It is stored, and what confirms it is a later turn end of the same session at which the runtime no longer lists the agent. Another session starting confirms nothing, and neither does a turn end for which the runtime sent no list: the Run then waits for its session to end.
+- **A stop that was never confirmed gives a report, not an end time.** When the session ends, the horizon passes, or `reconcile` is run after such a stop, the Run keeps what the agent reported and is closed with "ended by", not with the stop's time. If the runtime listed the agent as running well after that stop, the Run is recorded as still going when it was last seen.
 - **A dispatch the session waits on is recorded when its result arrives.** On current Claude Code that result carries an agent id and its stop arrives first; 0.3.0 treated it as a background launch and never finalized it, so it was later swept up as `interrupted`.
 - **Age is no longer evidence.** The session-start sweep that closed any pending Run older than an hour as `interrupted` is removed. A Run with no evidence stays pending, is reported at session start, and is recorded as `unknown` after seven days (`lifecycle.unresolved_horizon_days` in `budgets.yaml`).
 - **New outcome `unknown`:** the Run ended and nothing showed how. `interrupted` now means only that the session was seen to end while the Run was running.
 - **Reported, runtime and verified are separate columns:** `reported_outcome` (what the agent said), `runtime_outcome` (what the runtime established), `verified_state` (what the deliverable check proved). An `ok` that no check backed is displayed as `ok (reported)` everywhere.
-- **A result finds its Run by `tool_use_id`,** never by "the newest pending Run of the session", which swapped the results of two dispatches in flight.
-- **Tokens and tool calls are counted once.** The dispatch result's own usage is used when present, else the agent's transcript counted once per message id and tool-use id. `tokens_source` says which. Counts used to come out two to five times too high.
+- **A result finds its Run by `tool_use_id`,** never by "the newest pending Run of the session", which swapped the results of two dispatches in flight. A result whose id matches no pending Run is never given to another one. Each Run keeps its `tool_use_id`, so a result delivered a second time is recognized and ignored, whatever shape it has.
+- **Tokens and tool calls are counted once, for the whole Run.** Totals come from the subagent's own transcript, counted once per message id and tool-use id. Counts used to come out two to five times too high. The usage a dispatch result carries covers its final request only, so it is not used as a total: it is added only when the transcript does not yet hold that request, and with no transcript it is recorded and labelled as the last request. `tokens_source` says which.
+- **The report is what was handed back.** A subagent that uses the hand-back tool returns a short note as its result and as its last message. The handed-back report is the one saved, whether the hook saw it or it is read from the subagent's transcript, and the Run says where its report came from.
 - **Files are attributed by the runtime's agent id.** A write the main session made is never attributed to a Run.
 - **Every Run's delivered report is saved** under `<report_root>/runs/<run_id>.md` when the Executor names no file of its own, and the Run points at it (`deliverable_ref` kind `report`). A report handed back through the hand-back tool is captured.
 - **A failed dispatch is recorded as failed,** with the runtime's error, through `PostToolUseFailure`.
 - **`metaensemble reconcile` records what is known:** a Run that was seen to stop is written from that; the rest are `unknown`, not `interrupted`.
-- **Each new row says who wrote it:** `writer_version`, `runtime_version`, `agent_id`, `session_id`, `end_evidence`, `end_exact`.
+- **Each new row says who wrote it:** `writer_version`, `runtime_version`, `agent_id`, `session_id`, `tool_use_id`, `end_evidence`, `end_exact`.
 - **`session summary` and `standup` say "Runs recorded",** show reported and verified successes apart, and list dispatches still pending. `perf` leaves Runs whose end was not observed out of its latency figures.
 
 **What it checks**
@@ -94,7 +96,10 @@ Every change in behavior is listed here.
 - The deliverable check reporting success when tests had failed or had not run.
 - A leftover marker from one session blocking file writes in another.
 - A stop handled before its launch was recorded losing the Run's report.
-- A result delivered twice being logged as an unmatched result.
+- A result delivered twice being logged as an unmatched result, or, with another dispatch waiting, recorded as that dispatch's Run.
+- Another session starting in the project recording a still-running background agent as completed.
+- The note a subagent returns after handing its report back being saved in place of the report.
+- A dispatch the session waited on being recorded with the tokens of its last request only.
 - The evaluation harness's `lint_clean` criterion changing its verdict with the linter's default rule set. It now names its rules (the ones ruff applied by default when the first calibration was graded), so a fixed workspace gets the same grade on every ruff release; a workspace with its own ruff configuration is judged by it. With ruff 0.17 the paginator fixture's untouched code failed the criterion.
 
 ### Documentation
@@ -106,7 +111,7 @@ Every change in behavior is listed here.
 
 ### Compatibility
 
-- Tested on Claude Code 2.1.334. On another version the hooks still run; a Run whose events do not carry what the hooks read is recorded as `unknown`.
+- Tested on Claude Code 2.1.334. Support is decided by what an event carries, not by the version number: on another version the hooks behave the same way, and a Run whose events do not carry what the hooks read is recorded as `unknown`.
 - The `mcp` dependency is capped below 2: the 2.x line moved the API the server uses.
 - Ledger rows are read by the columns this version knows, so a Ledger a later version has added columns to stays readable.
 

@@ -315,20 +315,22 @@ A Run is written to the Ledger when one of these is observed, and the row says w
 
 - `tool_result` — the dispatch's own result arrived (a dispatch the session waited on).
 - `tool_failure` — the runtime reported that the dispatch failed.
-- `subagent_stop` — a background agent was seen to stop, and the runtime no longer lists it.
-- `not_listed` — the runtime no longer lists a background agent, and no stop was seen.
+- `subagent_stop` — a background agent was seen to stop, and at a later turn end of its session the runtime no longer lists it.
+- `not_listed` — the runtime no longer lists a background agent, and no stop was seen, or it was seen running after its last one.
 - `turn_ended` — the turn ended and a dispatch the session waited on never returned a result.
 - `session_end` — the session was seen to end.
-- `horizon` — nothing was observed for seven days (configurable as `lifecycle.unresolved_horizon_days` in `budgets.yaml`).
+- `horizon` — nothing was confirmed for seven days (configurable as `lifecycle.unresolved_horizon_days` in `budgets.yaml`).
 - `operator` — a person closed it with `metaensemble reconcile`.
 
-A stop is a stop *attempt*: another hook can block it and the agent then carries on. So a stop is stored on the pending record and the Run is written later, once the runtime no longer lists the agent. `end_exact` is 1 when `ended_ts` is the observed end, and 0 when it is "ended by": the moment the Run was closed, an upper bound. The same row results whatever order the events are handled in, and an event that arrives after the Run is written changes nothing.
+A stop is a stop *attempt*: another hook can block it and the agent then carries on. So a stop is stored on the pending record, and what confirms it is a later turn end of the same session at which the runtime no longer lists the agent. Nothing else confirms a stop: not another session starting, and not a turn end for which the runtime sent no list. When a Run is closed after a stop that was never confirmed (its session ended, the horizon passed, or an operator closed it), the stop supplies the report and not the end time.
+
+`end_exact` is 1 when `ended_ts` is the observed end, which only the first three kinds of evidence give, and 0 when it is "ended by": the moment the Run was closed, an upper bound. The same row results whatever order the events are handled in. An event that arrives after the Run is written changes nothing, and a result delivered twice is never given to another dispatch.
 
 ### Reconcile (CLI command)
 **Shape:** `metaensemble reconcile [--older-than-minutes N] [--dry-run]`.
 **Analog:** dead-letter requeue, closing an open ticket by hand.
 
-A person tells the framework that the Runs still pending are over. Use it for the ones that will never produce evidence: a runtime crash, a `kill -9`. A Run that was seen to stop is written from that observation. The rest are recorded as `unknown`: the operator knows they ended, not how. Without this command such a Run is recorded as `unknown` when it passes the horizon.
+A person tells the framework that the Runs still pending are over. Use it for the ones that will never produce evidence: a runtime crash, a `kill -9`. A Run that was seen to stop is written from that stop, with "ended by" now. The rest are recorded as `unknown`: the operator knows they ended, not how. Without this command the same happens when a Run passes the horizon.
 
 ### Pending sidecar
 **Shape:** JSON file at `<project>/.metaensemble/state/pending/<run_id>.json`.
@@ -366,6 +368,11 @@ Three answers that earlier versions folded into one. `reported_outcome` is what 
 
 The framework version that wrote the row and the runtime version that produced the Run. `writer_version` is NULL on every Run recorded before 0.4.0, which is how those Runs are told apart; `metaensemble migrate` lists them in `legacy-runs.json` with the cautions that apply to them.
 
+### `tool_use_id`, `agent_id`
+**Shape:** TEXT columns on `runs`.
+
+Two ids the runtime gives a dispatch. `tool_use_id` names the dispatch call itself and is what ties a result to its Run. A result whose id matches no pending Run is never given to another one; if a Run with that id is already recorded, the result is a second delivery and is ignored. `agent_id` names the subagent the runtime ran, and is what ties its file writes, its stop and its handed-back report to the Run.
+
 ### `requested_model_tier`
 **Shape:** TEXT column on `runs`.
 
@@ -377,7 +384,7 @@ The model tier the Coordinator's Manifest declared for this Run, captured by the
 Structured reference to the Deliverable a Run produced. Replaces the strict `deliverable_path` contract (which required a Markdown report under `reports/`) with four honest shapes:
 
 - `{"kind": "path",    "value": "<path>", "inferred": <bool>}` — a Markdown report path. `inferred` is true when the path came from regex over the tool response rather than from a Coordinator sentinel.
-- `{"kind": "report",  "value": "<path>", "len": <total chars>}` — the Run's delivered report, saved under the project's report root because the Executor named no file of its own.
+- `{"kind": "report",  "value": "<path>", "len": <total chars>, "source": "<where from>"}` — the Run's delivered report, saved under the project's report root because the Executor named no file of its own. `source` is `handback` (delivered through the hand-back tool), `result` (the dispatch result's own content) or `last_message` (the agent's last message at its stop). A handed-back report wins over the other two: what the runtime returns beside it is a short note, not the report.
 - `{"kind": "summary", "value": "<first 500 chars>", "len": <total chars>}` — short text deliverable (an answer, a review summary) with a length stamp, used when the report could not be saved.
 - `{"kind": "hash",    "value": "sha256:<hex>"}` — opaque deliverable (e.g. a pure code edit) digested from the touched-file set.
 
@@ -397,7 +404,7 @@ Aggregates the quality-gate findings (same content as `quality_findings_json`) p
 **Shape:** INTEGER columns on `runs`, default 0.
 **Analog:** Anthropic prompt-cache hit / fill counters.
 
-Anthropic prompt-cache read and creation tokens for the Run. Like the token counts, they come from the dispatch result's own usage when there is one, else from the agent's transcript counted once per message, and `tokens_source` says which (`result`, `transcript`, or `estimate`). Surfaced by `metaensemble perf` so Principals can see whether MetaEnsemble's orchestration overhead is being amortized by prompt caching.
+Anthropic prompt-cache read and creation tokens for the Run. Like the token counts, they are totals for the whole Run, read from the agent's own transcript and counted once per message. The usage a dispatch result carries covers its final request only, so it is not used as a total. `tokens_source` says what the figures are: `transcript`; `transcript_plus_last_request` when the transcript did not yet hold the final request and it was added; `result_last_request` when there was no transcript and the final request is all that is known; `estimate` when there was nothing. Surfaced by `metaensemble perf` so Principals can see whether MetaEnsemble's orchestration overhead is being amortized by prompt caching.
 
 ### `orchestration_tokens`
 **Shape:** INTEGER column on `runs`, default 0.

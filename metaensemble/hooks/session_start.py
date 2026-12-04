@@ -148,13 +148,13 @@ def _format_summary(
         lines.append(f"- {notice}")
     if reconciled_count:
         lines.append(
-            f"- Recorded {reconciled_count} Run(s) left by earlier sessions"
+            f"- Recorded {reconciled_count} Run(s) left by earlier sessions, with no word of them inside the horizon"
         )
     if unresolved_count:
         age = f", oldest {format_age(oldest_unresolved.total_seconds())}" if oldest_unresolved else ""
         lines.append(
             f"- Unresolved Runs from earlier sessions: {unresolved_count}{age} "
-            "(no evidence yet of how they ended; `metaensemble reconcile` closes them)"
+            "(not confirmed to have ended; `metaensemble reconcile` records them if you know they are over)"
         )
     return "\n".join(lines) + "\n"
 

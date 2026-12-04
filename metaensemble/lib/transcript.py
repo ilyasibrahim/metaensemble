@@ -80,6 +80,8 @@ class TranscriptHarvest:
     runtime_version: str | None = None
     # The report a subagent delivered through the hand-back tool, if it did.
     handback_report: str | None = None
+    # The usage block of the last message read: the final request, as recorded.
+    last_usage: dict[str, int] | None = None
 
 
 def _iter_transcript_lines(path: Path) -> Iterable[dict[str, Any]]:
@@ -324,6 +326,7 @@ def walk_transcript(
     tool_ids_seen: set[str] = set()
     runtime_version: str | None = None
     handback_report: str | None = None
+    last_message_key: str | None = None
 
     records = list(_iter_transcript_lines(path))
     dispatch_indices = _select_dispatch_tool_use_indices(
@@ -379,6 +382,7 @@ def walk_transcript(
             if usage and in_window:
                 # The last record of a message carries its final usage.
                 usage_by_message[message_key] = usage
+                last_message_key = message_key
 
         if not in_window:
             continue
@@ -439,6 +443,15 @@ def walk_transcript(
             except (TypeError, ValueError):
                 errors.append("usage tokens unparseable")
 
+    last_usage: dict[str, int] | None = None
+    if last_message_key is not None:
+        last_usage = {}
+        for key in totals:
+            try:
+                last_usage[key] = int(usage_by_message[last_message_key].get(key) or 0)
+            except (TypeError, ValueError):
+                last_usage[key] = 0
+
     return TranscriptHarvest(
         files_touched=tuple(sorted(files)),
         tool_use=tool_stats,
@@ -452,6 +465,7 @@ def walk_transcript(
         message_count=len(usage_by_message),
         runtime_version=runtime_version,
         handback_report=handback_report,
+        last_usage=last_usage,
     )
 
 

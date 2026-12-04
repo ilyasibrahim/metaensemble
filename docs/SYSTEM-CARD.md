@@ -196,19 +196,30 @@ which evidence (`end_evidence`). Four limits follow.
   `budget_exceeded` only when the parent transcript holds the runtime's
   max-budget marker. `unknown` is a statement about the record, not
   about the work.
-- **Knowing that a background agent is still running depends on the
-  runtime.** The hooks read the `background_tasks` list the runtime
-  sends with the Stop event. When a runtime does not send it, only Runs
-  that were seen to stop are written at the end of a turn; the others
-  wait for the session to end.
+- **Confirming that a background agent ended depends on the runtime.**
+  A stop is an attempt that another hook can block. What confirms it is
+  the `background_tasks` list the runtime sends with the Stop event, on
+  which a finished agent no longer appears. When the runtime does not
+  send that list, no stop is confirmed and a background Run is written
+  when its session ends. A Run closed after a stop that was never
+  confirmed keeps its report and is given no exact end time. Another
+  session starting never closes a Run.
+- **Token figures are as good as the transcript.** A Run's totals are
+  read from the subagent's own transcript, once per message. The usage a
+  dispatch result carries covers its final request only (documented, and
+  observed on Claude Code 2.1.336: for a Run of three requests it equals
+  the third). With no transcript, that single request is recorded and
+  labelled `result_last_request`, which is not a total.
 - **Not everything the design allows for was observed.** The event
   order, the fields, and the transcript layout were observed on Claude
   Code 2.1.334 in non-interactive (print) mode. A stop that another hook
   blocks, the `SubagentHandback` event, and a SessionEnd caused by
   `/clear` or a resume are handled as the runtime's documentation
   describes them and are covered by tests with payloads of that shape,
-  but were not observed live. A handed-back report is also read from the
-  agent's own transcript, which was observed.
+  but were not observed live. The documentation says a subagent that
+  hands its report back returns a short note in its place; the hooks
+  take the handed-back report, from the hook event or from the agent's
+  own transcript.
 
 ### Runs recorded before 0.4.0
 
@@ -254,16 +265,19 @@ fixtures and baseline cells are present in the run.
   Python 3.10, 3.11, 3.12, 3.13). Windows is not currently exercised.
 - **Runtime**: Requires Claude Code with the PreToolUse, PostToolUse,
   SessionStart, SubagentStop and Stop hook events. Tested on Claude Code
-  2.1.334. PostToolUseFailure, SubagentStart, SessionEnd and the
-  `background_tasks` list are used when the runtime provides them:
-  without SubagentStart a standing Executor is not handed its history;
-  without SessionEnd a Run still pending when its session ends is
-  recorded at the next session start if it was seen to stop, and
-  otherwise at the horizon; without `status` on an Agent result the
-  result is treated as delivered. On a runtime outside the tested
-  version a Run whose events do not carry what the hooks read is
-  recorded as `unknown`, and nothing is guessed. `metaensemble doctor`
-  (`C17`) reports the runtime version recorded on your Runs.
+  2.1.334. Support is decided by what an event carries, not by the
+  version number: on a version that was not tested the hooks behave the
+  same way, and a version is never refused or recorded more cautiously
+  only because it is new. Where a field or an event is missing the hooks
+  do less and never guess. Without SubagentStart a standing Executor is
+  not handed its history. Without the `background_tasks` list no stop is
+  confirmed, and a background Run is written when its session ends.
+  Without SessionEnd as well, it is written at the horizon (seven days),
+  or when the Principal runs `metaensemble reconcile`. Without `status`
+  on an Agent result the result is treated as delivered. Without an id
+  on the dispatch result it is matched only to the single dispatch that
+  fits. `metaensemble doctor` (`C17`) reports the runtime version
+  recorded on your Runs.
 - **Upgrading**: after installing a new version, run `metaensemble
   user-setup` again so the vendored runtime, the launcher and the hook
   registrations match it, then `metaensemble migrate` in each project

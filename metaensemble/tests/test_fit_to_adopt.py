@@ -23,6 +23,8 @@ import textwrap
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[2]
 PY = sys.executable
 
@@ -30,8 +32,24 @@ PY = sys.executable
 # --- Helpers ---------------------------------------------------------------
 
 
+# Projects built by `adopted_project`. An adoption counts only on the machine
+# it was made on, which for a hook is the home directory it is run with.
+_ADOPTED: list[Path] = []
+
+
+def _adopt_on(home: Path) -> None:
+    """Make every project built here an adoption made on the machine `home` stands for."""
+    from metaensemble.lib.project import is_registered, read_adoption, register_adoption
+
+    for project in _ADOPTED:
+        record = read_adoption(project)
+        if record is not None and not is_registered(record, home):
+            register_adoption(record, project, home)
+
+
 def run_hook(name: str, payload: dict, *, cwd: Path, home: Path, env: dict | None = None):
     """Invoke one hook exactly as the launcher does. Returns (exit, stdout-json, stderr)."""
+    _adopt_on(home)
     full_env = {**os.environ, "HOME": str(home), "PYTHONPATH": str(ROOT)}
     for key in ("METAENSEMBLE_STATE_DIR", "CLAUDE_PROJECT_DIR"):
         full_env.pop(key, None)
@@ -57,9 +75,11 @@ def adopted_project(base: Path, name: str = "proj") -> Path:
 
     for sub in ("state", "manifests", "hooks"):
         (meta / sub).mkdir(parents=True, exist_ok=True)
-    # The act of adopting: the record, and this machine's note of it. The
-    # tests' home directory is the one the hooks are run with.
+    # The act of adopting: the record, and this machine's note of it. A hook
+    # is run with a home directory of its own, and `run_hook` notes the
+    # adoption there too.
     write_adoption(project, framework_version="0.4.0")
+    _ADOPTED.append(project)
     return project
 
 
@@ -365,7 +385,7 @@ def test_foreground_result_with_agent_id_is_recorded(tmp_path, isolated_home):
     row = rows[0]
     assert row["outcome"] == "ok"
     assert row["runtime_outcome"] == "completed"
-    assert row["tokens_out"] == 345 and row["tokens_source"] == "result"
+    assert row["tokens_out"] == 345 and row["tokens_source"] == "result_last_request"
     assert row["agent_id"] == "a1" and row["end_exact"] == 1
     assert pending(project) == []
 
@@ -426,7 +446,6 @@ BACKGROUND_ORDERS = {
     "no turn end while it ran": ["launch", "stop", "turn"],
     "everything twice": ["launch", "launch", "turn-while-running", "stop", "stop", "turn", "turn"],
     "the stop handled before the launch": ["stop", "launch", "turn"],
-    "the session ends with no turn end": ["launch", "stop", "end"],
     "again after the write": ["launch", "stop", "turn", "stop", "launch", "turn", "end"],
 }
 
@@ -480,6 +499,354 @@ def test_background_events_in_any_order_give_the_same_record(tmp_path, isolated_
     assert expected["hook_errors"] == "" and expected["left_behind"] == []
     for name, record in records.items():
         assert record == expected, f"`{name}` gave a different record"
+
+
+def hook_errors(project: Path) -> str:
+    log = project / ".metaensemble" / "hooks" / "log.jsonl"
+    return log.read_text() if log.exists() else ""
+
+
+def failure(cwd: Path, home: Path, *, session: str, tool_use_id: str, error: str = "the agent crashed"):
+    return run_hook("post_task.py", {
+        "hook_event_name": "PostToolUseFailure", "tool_name": "Agent", "session_id": session,
+        "tool_use_id": tool_use_id, "error": error,
+        "tool_input": {"subagent_type": "backend", "prompt": "Do the work.", "description": "work"},
+    }, cwd=cwd, home=home)
+
+
+def handback(cwd: Path, home: Path, *, session: str, agent_id: str, text: str):
+    """The subagent delivers its report through the hand-back tool."""
+    return run_hook("post_task.py", {
+        "hook_event_name": "PostToolUse", "tool_name": "SubagentHandback", "session_id": session,
+        "agent_id": agent_id, "agent_type": "backend", "tool_use_id": f"handback-{agent_id}",
+        "tool_input": {"message": text}, "tool_response": {"ok": True},
+    }, cwd=cwd, home=home)
+
+
+def own_transcript(session_transcript: Path, agent_id: str, messages: list[dict]) -> Path:
+    """The subagent's own transcript, where the runtime keeps it: beside the session's."""
+    session_transcript.parent.mkdir(parents=True, exist_ok=True)
+    session_transcript.touch()
+    own = session_transcript.with_suffix("") / "subagents" / f"agent-{agent_id}.jsonl"
+    own.parent.mkdir(parents=True, exist_ok=True)
+    now = datetime.now(timezone.utc).isoformat()
+    records = [
+        {"type": "assistant", "version": "2.1.336", "timestamp": now,
+         "message": {"role": "assistant", "id": m["id"], "model": "claude-haiku-5-5",
+                     "usage": m["usage"], "content": m.get("content", [])}}
+        for m in messages
+    ]
+    own.write_text("\n".join(json.dumps(r) for r in records) + "\n")
+    return own
+
+
+def backdate_stop(project: Path, seconds: float) -> None:
+    """Make the stop on every pending Run older, as if time had passed since it."""
+    for path in pending(project):
+        data = json.loads(path.read_text())
+        stop_seen = (data.get("extra") or {}).get("stop")
+        if stop_seen:
+            stop_seen["ts"] = (datetime.now(timezone.utc) - timedelta(seconds=seconds)).isoformat()
+            path.write_text(json.dumps(data))
+
+
+# --- A result belongs to its own dispatch and to no other ---------------------
+
+
+@pytest.mark.parametrize("variant", ["same prompt", "different prompts", "a result that names no agent", "a failure"])
+def test_a_second_delivery_never_takes_another_dispatchs_place(tmp_path, isolated_home, variant):
+    """Defect: a result delivered twice, while another dispatch of the session was waiting, was handed to
+    that dispatch. The waiting Run was recorded with the first one's result and agent, and its own result
+    then had nowhere to go."""
+    project = adopted_project(tmp_path)
+    other_prompt = "Do the other work." if variant == "different prompts" else "Do the work."
+    pre(project, isolated_home, session="s", tool_use_id="A")
+    pre(project, isolated_home, session="s", tool_use_id="B", prompt=other_prompt)
+
+    def deliver_first() -> None:
+        if variant == "a failure":
+            failure(project, isolated_home, session="s", tool_use_id="A")
+        elif variant == "a result that names no agent":
+            post(project, isolated_home, session="s", tool_use_id="A",
+                 response={"content": [{"type": "text", "text": "A finished."}]})
+        else:
+            post(project, isolated_home, session="s", tool_use_id="A", response=completed("agent-A", "A finished."))
+
+    deliver_first()
+    deliver_first()
+
+    rows = runs(project)
+    assert len(rows) == 1, "the second delivery wrote a second Run"
+    assert rows[0]["tool_use_id"] == "A"
+    assert rows[0]["outcome"] == ("failed" if variant == "a failure" else "ok")
+    assert len(pending(project)) == 1, "the waiting dispatch was used up by the second delivery"
+    assert hook_errors(project) == "", "a second delivery is not an error"
+
+    post(project, isolated_home, session="s", tool_use_id="B", prompt=other_prompt,
+         response=completed("agent-B", "B finished."))
+    by_call = {r["tool_use_id"]: r for r in runs(project)}
+    assert set(by_call) == {"A", "B"}
+    assert by_call["B"]["agent_id"] == "agent-B" and "B finished." in report_text(project, by_call["B"])
+    assert pending(project) == []
+
+
+def test_a_result_with_no_id_is_matched_only_when_exactly_one_dispatch_fits(tmp_path, isolated_home):
+    """A runtime that sends no id for the dispatch call: the result goes to the one waiting dispatch with
+    the same prompt and Role, and otherwise to none."""
+    project = adopted_project(tmp_path)
+    pre(project, isolated_home, session="s", tool_use_id="A", prompt="First task.")
+    pre(project, isolated_home, session="s", tool_use_id="B", prompt="Second task.")
+
+    def result_without_id(prompt: str, text: str) -> None:
+        run_hook("post_task.py", {
+            "hook_event_name": "PostToolUse", "tool_name": "Task", "session_id": "s",
+            "tool_input": {"subagent_type": "backend", "prompt": prompt},
+            "tool_response": {"content": [{"type": "text", "text": text}]},
+        }, cwd=project, home=isolated_home)
+
+    result_without_id("A task nobody dispatched.", "Not ours.")
+    assert runs(project) == [] and len(pending(project)) == 2, "a result that fits no dispatch was given to one"
+    assert "post-task-no-pending" in hook_errors(project)
+
+    result_without_id("Second task.", "Second done.")
+    (row,) = runs(project)
+    assert row["tool_use_id"] == "B" and "Second done." in report_text(project, row)
+
+    result_without_id("First task.", "First done.")
+    assert {r["tool_use_id"] for r in runs(project)} == {"A", "B"} and pending(project) == []
+
+
+# --- A stop is not the end until the Run's own session confirms it ------------
+
+
+def test_another_session_starting_does_not_close_a_run_whose_stop_was_blocked(tmp_path, isolated_home):
+    """Defect: a background agent tried to stop, another hook kept it running, and the next session
+    opened in the project recorded it as completed, with the time of that first attempt as its exact end."""
+    project = adopted_project(tmp_path)
+    pre(project, isolated_home, session="old", tool_use_id="A")
+    post(project, isolated_home, session="old", tool_use_id="A", response=launched("agent-A"))
+    subagent_stop(project, isolated_home, session="old", agent_id="agent-A", last="First attempt finished.")
+    stop(project, isolated_home, session="old", background_tasks=[running("agent-A")])
+    assert runs(project) == []
+
+    _rc, out, _ = run_hook("session_start.py", {"hook_event_name": "SessionStart", "session_id": "new",
+                                               "source": "startup"}, cwd=project, home=isolated_home)
+    assert runs(project) == [], "another session starting closed a Run that was still going"
+    assert len(pending(project)) == 1
+    assert "Unresolved Runs from earlier sessions: 1" in json.dumps(out)
+
+    # The agent finishes for good, and its own session sees that it is gone.
+    subagent_stop(project, isolated_home, session="old", agent_id="agent-A",
+                  last="Final report. All tests pass.")
+    stop(project, isolated_home, session="old", background_tasks=[])
+    (row,) = runs(project)
+    assert report_text(project, row).strip() == "Final report. All tests pass."
+    assert row["end_evidence"] == "subagent_stop" and row["end_exact"] == 1
+    assert pending(project) == []
+
+    run_hook("session_start.py", {"hook_event_name": "SessionStart", "session_id": "newer"},
+             cwd=project, home=isolated_home)
+    assert len(runs(project)) == 1, "the Run was recorded twice"
+
+
+def test_a_session_that_ends_after_a_stop_keeps_the_report_and_no_exact_end(tmp_path, isolated_home):
+    """The session ends after a stop that nothing confirmed. The report stands. The time of the stop is
+    not recorded as the end: the Run is closed with "ended by"."""
+    project = adopted_project(tmp_path)
+    pre(project, isolated_home, session="s1", tool_use_id="t1")
+    post(project, isolated_home, session="s1", tool_use_id="t1", response=launched("a1"))
+    subagent_stop(project, isolated_home, session="s1", agent_id="a1", last="Implemented the change. All tests pass.")
+    end_session(project, isolated_home, session="s1")
+
+    (row,) = runs(project)
+    assert row["outcome"] == "ok" and row["reported_outcome"] == "ok" and row["runtime_outcome"] == "completed"
+    assert row["end_evidence"] == "session_end" and row["end_exact"] == 0
+    assert "Implemented the change" in report_text(project, row)
+
+
+def test_a_run_still_listed_well_after_its_stop_was_not_ended_by_it(tmp_path, isolated_home):
+    """The runtime lists the agent as running long after its stop: the stop did not end the Run. When the
+    session then ends, the Run was still going. What it said at that stop is kept as its output."""
+    project = adopted_project(tmp_path)
+    pre(project, isolated_home, session="s1", tool_use_id="t1")
+    post(project, isolated_home, session="s1", tool_use_id="t1", response=launched("a1"))
+    subagent_stop(project, isolated_home, session="s1", agent_id="a1", last="First attempt. Looks complete.")
+    backdate_stop(project, seconds=60)
+    stop(project, isolated_home, session="s1", background_tasks=[running("a1")])
+    assert runs(project) == []
+    end_session(project, isolated_home, session="s1")
+
+    (row,) = runs(project)
+    assert row["outcome"] == "interrupted" and row["runtime_outcome"] == "ended_unobserved"
+    assert row["end_evidence"] == "session_end" and row["end_exact"] == 0
+    assert "did not end it" in row["failure_reason"]
+    assert "First attempt" in report_text(project, row)
+
+
+def test_a_turn_ending_in_the_same_instant_as_the_stop_changes_nothing(tmp_path, isolated_home):
+    """The runtime's list can still name an agent whose stop is being handled at that moment. That is not
+    evidence that it carried on."""
+    project = adopted_project(tmp_path)
+    pre(project, isolated_home, session="s1", tool_use_id="t1")
+    post(project, isolated_home, session="s1", tool_use_id="t1", response=launched("a1"))
+    subagent_stop(project, isolated_home, session="s1", agent_id="a1", last="Done. All tests pass.")
+    stop(project, isolated_home, session="s1", background_tasks=[running("a1")])
+    stop(project, isolated_home, session="s1", background_tasks=[])
+
+    (row,) = runs(project)
+    assert row["outcome"] == "ok" and row["end_evidence"] == "subagent_stop" and row["end_exact"] == 1
+
+
+# --- The report is what was handed back, not the note about it ------------------
+
+
+@pytest.mark.parametrize("seen_by", ["the hand-back hook", "the transcript only"])
+def test_a_foreground_handback_report_is_not_replaced_by_the_note(tmp_path, isolated_home, seen_by):
+    """Defect: a subagent that hands its report back returns only a short note as its result. The note was
+    saved as the Run's report and the report itself was dropped."""
+    project = adopted_project(tmp_path)
+    actual = "REPORT: migrated the billing table. 14 tests pass."
+    session_transcript = tmp_path / "sessions" / "s1.jsonl"
+    pre(project, isolated_home, session="s1", tool_use_id="t1")
+    if seen_by == "the hand-back hook":
+        handback(project, isolated_home, session="s1", agent_id="a1", text=actual)
+        own_transcript(session_transcript, "a1", [])
+    else:
+        own_transcript(session_transcript, "a1", [
+            {"id": "m1", "usage": {"input_tokens": 5, "output_tokens": 7},
+             "content": [{"type": "tool_use", "id": "toolu_hb", "name": "SubagentHandback",
+                          "input": {"message": actual}}]},
+        ])
+    subagent_stop(project, isolated_home, session="s1", agent_id="a1", last="", background_tasks=[running("a1")])
+    run_hook("post_task.py", {
+        "hook_event_name": "PostToolUse", "tool_name": "Agent", "session_id": "s1", "tool_use_id": "t1",
+        "transcript_path": str(session_transcript),
+        "tool_input": {"subagent_type": "backend", "prompt": "Do the work."},
+        "tool_response": completed("a1", "Report delivered via SubagentHandback."),
+    }, cwd=project, home=isolated_home)
+
+    (row,) = runs(project)
+    assert report_text(project, row).strip() == actual, "the note about the hand-back was saved as the report"
+    assert json.loads(row["deliverable_ref_json"])["source"] == "handback"
+    assert row["outcome"] == "ok" and row["reported_outcome"] == "ok"
+    held = project / ".metaensemble" / "state" / "pending" / "unmatched"
+    assert not held.exists() or list(held.iterdir()) == []
+
+    # The Executor's history, and relaunch, point at the report that was recovered.
+    pre(project, isolated_home, session="s2", tool_use_id="t2")
+    _rc, out, _ = _subagent_start(project, isolated_home, session="s2", agent_id="a2")
+    context = (out.get("hookSpecificOutput") or {}).get("additionalContext") or ""
+    assert row["deliverable_path"] in context
+    assert actual in (project / row["deliverable_path"]).read_text()
+
+
+def test_ordinary_foreground_content_is_still_the_report(tmp_path, isolated_home):
+    project = adopted_project(tmp_path)
+    pre(project, isolated_home, session="s1", tool_use_id="t1")
+    post(project, isolated_home, session="s1", tool_use_id="t1", response=completed("a1", "Renamed the module. Done."))
+    (row,) = runs(project)
+    assert report_text(project, row).strip() == "Renamed the module. Done."
+    assert json.loads(row["deliverable_ref_json"])["source"] == "result"
+
+
+def test_a_background_handback_wins_over_the_closing_message(tmp_path, isolated_home):
+    """At its stop, a subagent that handed its report back has a closing message that is not the report."""
+    project = adopted_project(tmp_path)
+    pre(project, isolated_home, session="s1", tool_use_id="t1")
+    post(project, isolated_home, session="s1", tool_use_id="t1", response=launched("a1"))
+    handback(project, isolated_home, session="s1", agent_id="a1", text="REPORT: rewrote the parser. All tests pass.")
+    subagent_stop(project, isolated_home, session="s1", agent_id="a1", last="I have delivered my report.",
+                  background_tasks=[running("a1")])
+    stop(project, isolated_home, session="s1", background_tasks=[])
+
+    (row,) = runs(project)
+    assert report_text(project, row).strip() == "REPORT: rewrote the parser. All tests pass."
+    assert json.loads(row["deliverable_ref_json"])["source"] == "handback"
+
+
+def test_after_a_blocked_stop_the_last_handback_is_the_report(tmp_path, isolated_home):
+    project = adopted_project(tmp_path)
+    pre(project, isolated_home, session="s1", tool_use_id="t1")
+    post(project, isolated_home, session="s1", tool_use_id="t1", response=launched("a1"))
+    handback(project, isolated_home, session="s1", agent_id="a1", text="DRAFT: half of it is done.")
+    subagent_stop(project, isolated_home, session="s1", agent_id="a1", last="Delivered.")
+    stop(project, isolated_home, session="s1", background_tasks=[running("a1")])     # it was told to carry on
+    handback(project, isolated_home, session="s1", agent_id="a1", text="FINAL: all of it is done. All tests pass.")
+    subagent_stop(project, isolated_home, session="s1", agent_id="a1", last="Delivered.", stop_hook_active=True)
+    stop(project, isolated_home, session="s1", background_tasks=[])
+
+    (row,) = runs(project)
+    assert report_text(project, row).strip() == "FINAL: all of it is done. All tests pass."
+
+
+# --- Token totals are for the Run, not for its last request ---------------------
+
+TWO_REQUESTS = [
+    {"id": "m1", "usage": {"input_tokens": 100, "output_tokens": 200, "cache_read_input_tokens": 10,
+                           "cache_creation_input_tokens": 1000}},
+    {"id": "m2", "usage": {"input_tokens": 100, "output_tokens": 200, "cache_read_input_tokens": 1010,
+                           "cache_creation_input_tokens": 50}},
+]
+LAST_REQUEST = {"input_tokens": 100, "output_tokens": 200, "cache_read_input_tokens": 1010,
+                "cache_creation_input_tokens": 50}
+
+
+def _foreground_with_transcript(project: Path, home: Path, tmp_path: Path, messages: list[dict] | None,
+                                usage: dict) -> dict:
+    session_transcript = tmp_path / "sessions" / f"{project.name}.jsonl"
+    pre(project, home, session="s1", tool_use_id="t1")
+    if messages is not None:
+        own_transcript(session_transcript, "a1", messages)
+    else:
+        session_transcript.parent.mkdir(parents=True, exist_ok=True)
+        session_transcript.touch()
+    run_hook("post_task.py", {
+        "hook_event_name": "PostToolUse", "tool_name": "Agent", "session_id": "s1", "tool_use_id": "t1",
+        "transcript_path": str(session_transcript),
+        "tool_input": {"subagent_type": "backend", "prompt": "Do the work."},
+        "tool_response": completed("a1", "Done.", usage=usage),
+    }, cwd=project, home=home)
+    (row,) = runs(project)
+    return row
+
+
+def test_token_totals_cover_the_whole_run_however_it_was_dispatched(tmp_path, isolated_home):
+    """Defect: for a dispatch the session waited on, the totals were taken from the result's usage, which
+    covers the last request only. A Run of two requests was recorded with half its tokens, and differently
+    from the same Run dispatched in the background."""
+    foreground = _foreground_with_transcript(adopted_project(tmp_path, "fg"), isolated_home, tmp_path,
+                                             TWO_REQUESTS, LAST_REQUEST)
+
+    project = adopted_project(tmp_path, "bg")
+    pre(project, isolated_home, session="s1", tool_use_id="t1")
+    post(project, isolated_home, session="s1", tool_use_id="t1", response=launched("a1"))
+    transcript = own_transcript(tmp_path / "sessions" / "bg.jsonl", "a1", TWO_REQUESTS)
+    subagent_stop(project, isolated_home, session="s1", agent_id="a1", last="Done.", transcript=transcript,
+                  background_tasks=[running("a1")])
+    stop(project, isolated_home, session="s1", background_tasks=[])
+    (background,) = runs(project)
+
+    for row in (foreground, background):
+        assert (row["tokens_in"], row["tokens_out"]) == (200, 400), "the totals are not for the whole Run"
+        assert (row["cache_read_tokens"], row["cache_create_tokens"]) == (1020, 1050)
+        assert row["tokens_source"] == "transcript"
+
+
+def test_the_last_request_alone_is_recorded_as_just_that(tmp_path, isolated_home):
+    """With no transcript of the agent's own, the result's usage is all there is. It is recorded, and
+    labelled as the last request and not as the Run's total."""
+    row = _foreground_with_transcript(adopted_project(tmp_path), isolated_home, tmp_path, None, LAST_REQUEST)
+    assert (row["tokens_in"], row["tokens_out"]) == (100, 200)
+    assert row["tokens_source"] == "result_last_request"
+
+
+def test_a_last_request_the_transcript_does_not_hold_yet_is_added_once(tmp_path, isolated_home):
+    """The result can arrive before the transcript holds the final message. That request is then added to
+    what the transcript holds, and not when the transcript already has it."""
+    row = _foreground_with_transcript(adopted_project(tmp_path), isolated_home, tmp_path,
+                                      TWO_REQUESTS[:1], LAST_REQUEST)
+    assert (row["tokens_in"], row["tokens_out"]) == (200, 400)
+    assert row["tokens_source"] == "transcript_plus_last_request"
 
 
 def test_a_cleared_or_resumed_session_is_not_an_end(tmp_path, isolated_home):

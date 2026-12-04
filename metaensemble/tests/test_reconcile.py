@@ -2,12 +2,16 @@
 
 These tests drive `metaensemble.lib.lifecycle` directly. The rules:
 
-- at the end of a turn, a background Run the runtime no longer lists is over;
-  one it still lists is left alone; when the runtime could not be asked, only
-  a Run that was seen to stop is written;
+- at the end of a turn, a background Run the runtime no longer lists is over,
+  and that confirms its last stop was the end; one it still lists is left
+  alone; when the runtime could not be asked, nothing is confirmed and
+  background Runs wait;
 - when the session is seen to end, everything it still has pending is over;
-- at the start of another session, age alone closes nothing until the horizon;
-- `metaensemble reconcile` is a person saying the Runs are over.
+- at the start of another session, nothing of another session's is closed
+  until the horizon, whether or not a stop was seen;
+- `metaensemble reconcile` is a person saying the Runs are over;
+- a stop that was seen and never confirmed supplies the report and not an
+  exact end time.
 """
 from __future__ import annotations
 
@@ -137,12 +141,39 @@ def test_background_run_no_longer_listed_without_a_stop_is_unknown(state_root):
     assert row["outcome"] == "unknown" and row["end_evidence"] == END_NOT_LISTED and row["end_exact"] == 0
 
 
-def test_when_the_runtime_cannot_be_asked_only_a_seen_stop_counts(state_root):
+def test_when_the_runtime_cannot_be_asked_a_stop_alone_closes_nothing(state_root):
+    """Another hook can block a stop. Without the runtime's list nothing says
+    whether that happened, so both Runs wait for the session to end."""
     write_pending(state_root, _background("run-seen", "AG1", stop="Done."))
     write_pending(state_root, _background("run-unseen", "AG2"))
-    settle_turn([state_root], "sess-A", None)          # no background_tasks key at all
-    assert [r["run_id"] for r in _rows(state_root)] == ["run-seen"]
-    assert [p.run_id for p in iter_pending(state_root)] == ["run-unseen"]
+    assert settle_turn([state_root], "sess-A", None) == []      # no background_tasks key at all
+    assert _rows(state_root) == []
+    assert sorted(p.run_id for p in iter_pending(state_root)) == ["run-seen", "run-unseen"]
+
+
+def test_an_agent_listed_well_after_its_stop_carried_on(state_root):
+    """Listed as running long after the stop: the stop did not end the Run."""
+    write_pending(state_root, _background(stop="First attempt."))     # stopped months ago
+    assert settle_turn([state_root], "sess-A", _listed("AG1")) == []
+    assert iter_pending(state_root)[0].extra["stop"].get("seen_running_after")
+
+    # Gone from the list later, with no further stop seen: its end was not observed.
+    settle_turn([state_root], "sess-A", [])
+    row = _rows(state_root)[0]
+    assert row["outcome"] == "unknown" and row["end_evidence"] == END_NOT_LISTED and row["end_exact"] == 0
+    assert "carried on after its last observed stop" in row["failure_reason"]
+    assert row["reported_outcome"] == "ok", "what it said at that stop is kept as what it reported"
+
+
+def test_an_agent_listed_in_the_same_moment_as_its_stop_did_not_carry_on(state_root):
+    run = _background()
+    run.extra["stop"] = {"ts": _now(), "last_message": "Done.", "agent_transcript": None}
+    write_pending(state_root, run)
+    assert settle_turn([state_root], "sess-A", _listed("AG1")) == []
+    assert "seen_running_after" not in iter_pending(state_root)[0].extra["stop"]
+    settle_turn([state_root], "sess-A", [])
+    row = _rows(state_root)[0]
+    assert row["outcome"] == "ok" and row["end_evidence"] == END_SUBAGENT_STOP and row["end_exact"] == 1
 
 
 def test_settling_twice_writes_one_row(state_root):
@@ -172,11 +203,25 @@ def test_session_end_records_a_running_run_as_interrupted(state_root):
     assert row["tokens_out"] == 0 and row["verified_state"] == "not_run"
 
 
-def test_session_end_writes_a_stopped_run_from_its_stop(state_root):
+def test_session_end_writes_a_stopped_run_from_its_stop_without_an_exact_end(state_root):
+    """The stop supplies the report. Nothing confirmed it was the end, so its
+    time is not recorded as the end: the Run is closed with "ended by"."""
     write_pending(state_root, _background(stop="All done."))
     settle_session_end([state_root], "sess-A")
     row = _rows(state_root)[0]
-    assert row["outcome"] == "ok" and row["end_evidence"] == END_SUBAGENT_STOP
+    assert row["outcome"] == "ok" and row["reported_outcome"] == "ok" and row["runtime_outcome"] == "completed"
+    assert row["end_evidence"] == END_SESSION_END and row["end_exact"] == 0
+    assert row["ended_ts"] != "2026-05-19T07:30:00+00:00"
+
+
+def test_session_end_after_a_stop_that_did_not_end_the_run_is_interrupted(state_root):
+    write_pending(state_root, _background(stop="First attempt."))
+    settle_turn([state_root], "sess-A", _listed("AG1"))            # still running, long after the stop
+    settle_session_end([state_root], "sess-A")
+    row = _rows(state_root)[0]
+    assert row["outcome"] == "interrupted" and row["runtime_outcome"] == "ended_unobserved"
+    assert row["end_evidence"] == END_SESSION_END and row["end_exact"] == 0
+    assert "did not end it" in row["failure_reason"]
 
 
 def test_session_end_forgets_the_session_index(state_root, isolated_home):
@@ -238,10 +283,23 @@ def test_past_the_horizon_a_run_is_unknown_with_no_invented_end(state_root):
     assert row["tokens_out"] == 0
 
 
-def test_another_sessions_stopped_run_is_written_at_session_start(state_root):
+def test_another_session_starting_closes_nothing_even_after_a_stop(state_root):
+    """A stop is an attempt, and the session it belongs to may be open in
+    another window. Another session starting confirms nothing."""
     write_pending(state_root, _background(stop="Done."))
     written, unresolved = settle_stale(state_root, current_session="sess-new")
+    assert written == [] and [p.run_id for p in unresolved] == ["run-001"]
+    assert _rows(state_root) == [] and len(iter_pending(state_root)) == 1
+
+
+def test_past_the_horizon_a_stopped_run_is_closed_from_its_stop_without_an_exact_end(state_root):
+    old = (datetime.now(timezone.utc) - timedelta(days=9)).isoformat()
+    write_pending(state_root, _background(stop="Done.", started=old))
+    written, unresolved = settle_stale(state_root, current_session="sess-new")
     assert [w.outcome for w in written] == ["ok"] and unresolved == []
+    row = _rows(state_root)[0]
+    assert row["end_evidence"] == END_HORIZON and row["end_exact"] == 0
+    assert row["ended_ts"] != "2026-05-19T07:30:00+00:00"
 
 
 def test_the_starting_sessions_own_runs_are_not_touched(state_root):
@@ -299,6 +357,8 @@ def test_operator_closes_pending_runs_as_unknown(state_root):
     by_id = {r["run_id"]: r for r in _rows(state_root)}
     assert by_id["run-unseen"]["end_evidence"] == END_OPERATOR
     assert "metaensemble reconcile" in by_id["run-unseen"]["failure_reason"]
+    # The one that was seen to stop keeps its report, and no exact end either.
+    assert by_id["run-seen"]["end_evidence"] == END_OPERATOR and by_id["run-seen"]["end_exact"] == 0
 
 
 def test_operator_dry_run_and_age_filter_write_nothing(state_root):

@@ -67,7 +67,7 @@ def pending_line(state_dir: Path) -> str | None:
     stopped = sum(1 for p in pending if isinstance((p.extra or {}).get("stop"), dict))
     line = f"{len(pending)} Run(s) dispatched and not yet recorded: how they ended has not been observed"
     if stopped:
-        line += f" ({stopped} seen to stop, written at the next turn end)"
+        line += f" ({stopped} seen to stop, recorded once the runtime confirms the stop was the end)"
     return line + "."
 
 

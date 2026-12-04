@@ -229,13 +229,14 @@ currently exercised.
 `PreToolUse`, `PostToolUse`, `SubagentStop`, and `Stop`, and uses
 `PostToolUseFailure`, `SubagentStart`, `SessionEnd` and the `background_tasks`
 list sent with `Stop` when the runtime provides them. Tested on Claude Code
-2.1.334. Runtimes that lack an event degrade rather than break: without
-`SubagentStart` a standing Executor is not handed its history; without
-`SessionEnd` a Run still pending when its session ends is recorded at the next
-session start if it was seen to stop, and otherwise after seven days or by
-`metaensemble reconcile`; without `background_tasks` only Runs that were seen
-to stop are recorded at the end of a turn. Where an event does not carry what
-the hooks read, the Run is recorded as `unknown`.
+2.1.334. Support is decided by what an event carries, not by the version
+number, so an untested version behaves the same way. A runtime that lacks an
+event or a field degrades rather than breaks: without `SubagentStart` a
+standing Executor is not handed its history; without `background_tasks` no
+stop is confirmed, and a background Run is recorded when its session ends;
+without `SessionEnd` as well, it is recorded after seven days or by
+`metaensemble reconcile`. Where an event does not carry what the hooks read,
+the Run is recorded as `unknown`.
 
 **Concurrency.** Several sessions in one project on one machine are handled:
 each settles only its own Runs, and a Run is inserted once. The Ledger is a

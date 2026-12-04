@@ -23,15 +23,20 @@ When each hook writes:
 - PostToolUse of the dispatch, any result but a background launch: now.
 - SubagentStop: never. A stop is an attempt that another hook may block, so
   it is stored on the pending record and overwritten by a later one.
-- Stop (end of a turn): background Runs the runtime no longer lists.
+- Stop (end of a turn): background Runs the runtime no longer lists. That is
+  what confirms a stop was the end. With no list from the runtime, nothing
+  confirms it, and the Run waits.
 - SessionEnd: everything the session still has pending.
-- SessionStart: other sessions' Runs that have a stop observation, and Runs
-  older than the horizon, as `unknown`.
+- SessionStart: nothing of another session's, short of the horizon. Another
+  session starting says nothing about whether this one's agents still run.
+
+A stop that was seen and never confirmed still supplies the report, but not
+an exact end time: the Run is closed with "ended by", an upper bound.
 """
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterable
@@ -94,6 +99,22 @@ REASON_NOT_LISTED = "the runtime no longer lists the Run and no stop was observe
 REASON_TURN_ENDED = "the turn ended and the dispatch returned no result"
 REASON_HORIZON = "no evidence of how the Run ended"
 REASON_OPERATOR = "closed by `metaensemble reconcile`; the end was not observed"
+REASON_CARRIED_ON = "the Run carried on after its last observed stop, and its end was not seen"
+REASON_SESSION_END_AFTER_STOP = (
+    "the session ended while the Run was still running; its last stop attempt did not end it"
+)
+
+# Where a Run's report came from (`deliverable_ref.source`).
+SOURCE_HANDBACK = "handback"            # delivered through the hand-back tool
+SOURCE_RESULT = "result"                # the dispatch result's own content
+SOURCE_LAST_MESSAGE = "last_message"    # the agent's last message at its stop
+SOURCE_ERROR = "runtime_error"          # the runtime's error for a failed dispatch
+
+# How long after a stop the runtime must still list the agent as running
+# before that is taken to mean the stop did not end the Run. The runtime drops
+# a finished agent from its list at once; the margin covers a turn that ends
+# in the same instant.
+STOP_CONFIRM_GRACE = timedelta(seconds=5)
 
 DEFAULT_HORIZON = timedelta(days=7)
 _BUDGET_MARKERS = (
@@ -117,6 +138,7 @@ class Evidence:
     ended_ts: str
     end_exact: bool
     report_text: str | None = None
+    report_source: str | None = None          # where `report_text` came from
     result: dict[str, Any] | None = None      # the dispatch's own result payload, when there is one
     agent_id: str | None = None
     agent_transcript: str | None = None
@@ -352,6 +374,23 @@ def _save_report(project_root: Path, run_id: str, text: str) -> str | None:
 # --- The one write path ----------------------------------------------------
 
 
+_NO_CHECK_REASON = {
+    END_SESSION_END: "the session ended before the check could run",
+}
+
+
+def _same_request(recorded: dict[str, int] | None, last_request: dict[str, int]) -> bool:
+    """True when the transcript's last message is the request the result reports."""
+    if not recorded:
+        return False
+    return (
+        int(recorded.get("input_tokens") or 0) == last_request["tokens_in"]
+        and int(recorded.get("output_tokens") or 0) == last_request["tokens_out"]
+        and int(recorded.get("cache_read_input_tokens") or 0) == last_request["cache_read"]
+        and int(recorded.get("cache_creation_input_tokens") or 0) == last_request["cache_create"]
+    )
+
+
 def _usage_tokens(result: dict[str, Any] | None) -> dict[str, int] | None:
     usage = result.get("usage") if isinstance(result, dict) else None
     if not isinstance(usage, dict):
@@ -387,22 +426,36 @@ def write_run(pending: PendingRun, *, state_dir: Path, project_root: Path,
             _clear(state_dir, pending, agent_id)
             return None
 
+        held = _take_unmatched(state_dir, agent_id)
+        held_stop = held.get("stop") or {}
+        if not evidence.agent_transcript and held_stop.get("agent_transcript"):
+            # The agent's stop, handled before its Run was known, named its transcript.
+            evidence = replace(evidence, agent_transcript=held_stop["agent_transcript"])
         harvest, own = _harvest(pending, evidence)
-        report = (evidence.report_text or "").strip()
-        if not report and harvest is not None and harvest.handback_report:
-            report = harvest.handback_report.strip()
+        report, report_source = select_report(
+            extra, held, harvest, evidence.report_text, evidence.report_source,
+        )
         reported = classify_outcome(report) if report else None
 
         touched = files_touched(state_dir, pending, agent_id, harvest, own, project_root)
 
-        # Tokens: the result's own usage, else the agent's transcript, else an estimate.
-        used = _usage_tokens(evidence.result)
-        if used is not None:
-            tokens_source = "result"
-        elif harvest is not None and own and harvest.message_count:
+        # Tokens. The dispatch result's `usage` covers the final request only,
+        # not the Run: for a Run of three requests it equals the third. The
+        # whole-Run total is the agent's own transcript, counted once per
+        # message. If the transcript had not caught up with the final request
+        # when the result arrived, that request is added. With no transcript
+        # the final request is all there is, and the row says so.
+        last_request = _usage_tokens(evidence.result)
+        if harvest is not None and own and harvest.message_count:
             used = {"tokens_in": harvest.input_tokens, "tokens_out": harvest.output_tokens,
                     "cache_read": harvest.cache_read_tokens, "cache_create": harvest.cache_create_tokens}
             tokens_source = "transcript"
+            if last_request is not None and not _same_request(harvest.last_usage, last_request):
+                used = {key: used[key] + last_request[key] for key in used}
+                tokens_source = "transcript_plus_last_request"
+        elif last_request is not None:
+            used = last_request
+            tokens_source = "result_last_request"
         else:
             used = {"tokens_in": pending.estimated_tokens_in, "tokens_out": estimate_tokens(report),
                     "cache_read": harvest.cache_read_tokens if harvest else 0,
@@ -465,6 +518,8 @@ def write_run(pending: PendingRun, *, state_dir: Path, project_root: Path,
             if saved:
                 deliverable_path = saved
                 deliverable_ref = {"kind": "report", "value": saved, "len": len(report)}
+                if report_source:
+                    deliverable_ref["source"] = report_source
         if deliverable_ref is None:
             deliverable_ref = build_deliverable_ref(report, files_touched=tuple(touched))
 
@@ -475,7 +530,8 @@ def write_run(pending: PendingRun, *, state_dir: Path, project_root: Path,
             gate = (
                 compute_gate(pending, state_dir=state_dir, project_root=project_root, touched=touched)
                 if evidence.run_gate
-                else gate_not_run("the session ended before the check could run")
+                else gate_not_run(_NO_CHECK_REASON.get(
+                    evidence.end_evidence, "the Run was closed without the check being run"))
             )
         else:
             gate = gate_not_run(f"the Run did not finish with a reported success (outcome: {outcome})")
@@ -517,6 +573,7 @@ def write_run(pending: PendingRun, *, state_dir: Path, project_root: Path,
             runtime_version=harvest.runtime_version if harvest else None,
             agent_id=agent_id,
             session_id=pending.session_id or evidence.session_id or None,
+            tool_use_id=extra.get("tool_use_id") or None,
         )
         ledger.append_run(run)
 
@@ -563,33 +620,47 @@ def _clear(state_dir: Path, pending: PendingRun, agent_id: str | None) -> None:
     """Remove what a written Run left behind."""
     delete_pending(state_dir, pending.run_id)
     clear_agent_file_events(state_dir, agent_id)
-    _take_unmatched_stop(state_dir, agent_id)
+    _take_unmatched(state_dir, agent_id)
     if pending.session_id and not pendings_for_session(state_dir, pending.session_id):
         session_index.discard(pending.session_id, state_dir)
 
 
-# --- Observations stored on the pending record -----------------------------
+# --- Observations that arrive before their Run is known ----------------------
+#
+# A stop, or a handed-back report, can be handled before the event that ties
+# its agent to a Run. For a dispatch the session waits on, that is the normal
+# order: the stop and any hand-back come first, and the result, which names the
+# agent, comes last. For a background launch it happens when the stop is
+# handled before the launch is recorded. Either way the observation is held
+# beside the session's pending Runs, under the agent's id, and used when the
+# Run it belongs to is known.
 
 
-def _unmatched_stop_dir(state_dir: Path) -> Path:
+def _unmatched_dir(state_dir: Path) -> Path:
     from metaensemble.lib.sidecar import pending_dir
 
-    return pending_dir(state_dir) / "unmatched-stops"
+    return pending_dir(state_dir) / "unmatched"
 
 
-def _unmatched_stop_path(state_dir: Path, agent_id: str) -> Path:
+def _unmatched_path(state_dir: Path, agent_id: str) -> Path:
     safe = "".join(ch if ch.isalnum() or ch in "-_." else "_" for ch in str(agent_id))
-    return _unmatched_stop_dir(state_dir) / f"{safe}.json"
+    return _unmatched_dir(state_dir) / f"{safe}.json"
 
 
-def _hold_unmatched_stop(dirs: Iterable[Path], session_id: str, agent_id: str, stop: dict[str, Any]) -> bool:
-    """Keep a stop that arrived before its Run was tied to the agent.
+def _read_unmatched(path: Path) -> dict[str, Any]:
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
 
-    A background launch ties the runtime's agent id to the pending Run when
-    its result is processed. A stop that is processed first would find no Run
-    to belong to. It is held beside the session's pending Runs and picked up
-    when the launch is recorded. Nothing is held when the session has no Run
-    waiting to be tied to an agent: the stop is then not one of ours.
+
+def _hold_unmatched(dirs: Iterable[Path], session_id: str, agent_id: str, **observed: Any) -> bool:
+    """Keep an observation (`stop=...` or `report=...`) until its Run is known.
+
+    Nothing is held when the session has no Run waiting to be tied to an
+    agent: the observation is then not one of ours. A later observation of the
+    same kind replaces the earlier one.
     """
     held = False
     seen: set[Path] = set()
@@ -597,11 +668,13 @@ def _hold_unmatched_stop(dirs: Iterable[Path], session_id: str, agent_id: str, s
         if (pending.extra or {}).get("agent_id") or Path(state_dir) in seen:
             continue
         seen.add(Path(state_dir))
-        target = _unmatched_stop_path(state_dir, agent_id)
+        target = _unmatched_path(state_dir, agent_id)
         try:
+            data = _read_unmatched(target)
+            data.update({"session_id": session_id, "agent_id": agent_id, **observed})
             target.parent.mkdir(parents=True, exist_ok=True)
             tmp = target.with_name(target.name + ".tmp")
-            tmp.write_text(json.dumps({"session_id": session_id, "agent_id": agent_id, "stop": stop}))
+            tmp.write_text(json.dumps(data))
             tmp.replace(target)
             held = True
         except OSError:
@@ -609,44 +682,43 @@ def _hold_unmatched_stop(dirs: Iterable[Path], session_id: str, agent_id: str, s
     return held
 
 
-def _take_unmatched_stop(state_dir: Path, agent_id: str | None) -> dict[str, Any] | None:
-    """Remove and return the stop held for this agent, if there is one."""
+def _take_unmatched(state_dir: Path, agent_id: str | None) -> dict[str, Any]:
+    """Remove and return what is held for this agent: `stop` and/or `report`."""
     if not agent_id:
-        return None
-    path = _unmatched_stop_path(state_dir, agent_id)
-    try:
-        data = json.loads(path.read_text())
-    except (OSError, ValueError):
-        data = None
+        return {}
+    path = _unmatched_path(state_dir, agent_id)
+    data = _read_unmatched(path)
     try:
         path.unlink()
     except OSError:
         pass
-    stop = data.get("stop") if isinstance(data, dict) else None
-    return stop if isinstance(stop, dict) and stop.get("ts") else None
+    out: dict[str, Any] = {}
+    stop = data.get("stop")
+    if isinstance(stop, dict) and stop.get("ts"):
+        out["stop"] = stop
+    report = data.get("report")
+    if isinstance(report, dict) and isinstance(report.get("text"), str) and report["text"].strip():
+        out["report"] = report
+    return out
 
 
-def _drop_unmatched_stops(state_dir: Path, *, session_id: str | None = None,
-                          older_than: datetime | None = None) -> None:
-    """Discard held stops of a session that is over, or that nothing claimed in time."""
-    directory = _unmatched_stop_dir(state_dir)
+def _drop_unmatched(state_dir: Path, *, session_id: str | None = None,
+                    older_than: datetime | None = None) -> None:
+    """Discard observations of a session that is over, or that nothing claimed in time."""
+    directory = _unmatched_dir(state_dir)
     if not directory.is_dir():
         return
     for path in directory.glob("*.json"):
-        try:
-            data = json.loads(path.read_text())
-        except (OSError, ValueError):
-            data = {}
+        data = _read_unmatched(path)
         if session_id is not None and data.get("session_id") != session_id:
             continue
         if older_than is not None:
-            try:
-                seen = datetime.fromisoformat(str((data.get("stop") or {}).get("ts")))
-                if seen.tzinfo is None:
-                    seen = seen.replace(tzinfo=timezone.utc)
-            except (TypeError, ValueError):
-                seen = None
-            if seen is not None and seen > older_than:
+            stamps = [
+                _parse_ts((data.get(key) or {}).get("ts")) for key in ("stop", "report")
+                if isinstance(data.get(key), dict)
+            ]
+            newest = max((stamp for stamp in stamps if stamp is not None), default=None)
+            if newest is not None and newest > older_than:
                 continue
         try:
             path.unlink()
@@ -654,29 +726,72 @@ def _drop_unmatched_stops(state_dir: Path, *, session_id: str | None = None,
             pass
 
 
+def _parse_ts(raw: Any) -> datetime | None:
+    try:
+        parsed = datetime.fromisoformat(str(raw))
+    except (TypeError, ValueError):
+        return None
+    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
+
+
+# --- Observations stored on the pending record -----------------------------
+
+
 def bind_agent(state_dir: Path, pending: PendingRun, agent_id: str) -> None:
     """Record that the runtime launched this Run in the background as `agent_id`.
 
-    A stop that was processed before this launch is attached now, so the Run
-    is the same whichever of the two events was handled first.
+    A stop or a handed-back report that was handled before this launch is
+    attached now, so the Run is the same whichever event was handled first.
     """
     updates: dict[str, Any] = {"agent_id": agent_id, "background": True}
-    held = _take_unmatched_stop(state_dir, agent_id)
-    if held is not None and not (pending.extra or {}).get("stop"):
-        updates["stop"] = held
+    held = _take_unmatched(state_dir, agent_id)
+    extra = pending.extra or {}
+    for key in ("stop", "report"):
+        if key in held and not extra.get(key):
+            updates[key] = held[key]
     update_pending(state_dir, pending.run_id, **updates)
 
 
-def record_report(dirs: Iterable[Path], agent_id: str | None, text: str | None) -> bool:
-    """Store a report a subagent handed back. Returns True if it was stored."""
+def record_report(dirs: Iterable[Path], agent_id: str | None, text: str | None,
+                  session_id: str = "") -> bool:
+    """Store a report a subagent handed back. Returns True if it was stored.
+
+    The report goes on the pending Run tied to the agent. When no Run is tied
+    to it yet, which is always the case for a dispatch the session waits on,
+    it is held until the Run is known. A later hand-back replaces an earlier one.
+    """
     if not agent_id or not isinstance(text, str) or not text.strip():
         return False
+    dirs = list(dirs)
+    observed = {"ts": _now(), "text": text}
     found = find_by_agent(dirs, agent_id)
     if found is None:
-        return False
+        return bool(session_id) and _hold_unmatched(dirs, session_id, str(agent_id), report=observed)
     state_dir, pending = found
-    update_pending(state_dir, pending.run_id, report={"ts": _now(), "text": text})
+    update_pending(state_dir, pending.run_id, report=observed)
     return True
+
+
+def select_report(extra: dict[str, Any], held: dict[str, Any] | None,
+                  harvest: TranscriptHarvest | None, delivered: str | None,
+                  delivered_source: str | None) -> tuple[str, str | None]:
+    """Which text is the Run's report, and where it came from.
+
+    A subagent that uses the hand-back tool delivers its report through that
+    call. What the runtime then returns as the result's content, and as the
+    last message at its stop, is a short note or closing text and not the
+    report. So a handed-back report wins whenever one is known: stored by the
+    hook, held until the agent was known, or read from the agent's own
+    transcript. The same rule applies however the Run ended.
+    """
+    stored = extra.get("report") if isinstance(extra.get("report"), dict) else {}
+    waiting = (held or {}).get("report") if isinstance((held or {}).get("report"), dict) else {}
+    for candidate in (stored.get("text"), waiting.get("text"),
+                      harvest.handback_report if harvest is not None else None):
+        if isinstance(candidate, str) and candidate.strip():
+            return candidate.strip(), SOURCE_HANDBACK
+    text = (delivered or "").strip()
+    return text, (delivered_source if text else None)
 
 
 def record_stop(dirs: Iterable[Path], *, agent_id: str | None, last_message: str | None,
@@ -689,29 +804,26 @@ def record_stop(dirs: Iterable[Path], *, agent_id: str | None, last_message: str
     here, in the subagent's own time, so the result is ready when the Run is
     written. Returns the gate's summary to surface, if any.
 
-    A stop for an agent no pending Run is tied to yet is held until the launch
-    that ties it is recorded (see `bind_agent`).
+    A stop for an agent no pending Run is tied to yet is held until the Run
+    is known (see `bind_agent`).
     """
     dirs = list(dirs)
+    observed = {"ts": _now(), "last_message": last_message or "", "agent_transcript": agent_transcript,
+                "stop_hook_active": bool(stop_hook_active)}
     found = find_by_agent(dirs, agent_id)
     if found is None:
         if agent_id and session_id:
-            _hold_unmatched_stop(dirs, session_id, str(agent_id), {
-                "ts": _now(), "last_message": last_message or "", "agent_transcript": agent_transcript,
-                "stop_hook_active": bool(stop_hook_active),
-            })
+            _hold_unmatched(dirs, session_id, str(agent_id), stop=observed)
         return None
     state_dir, pending = found
     project_root = project_root_of(state_dir, pending)
     extra = pending.extra or {}
-    now = _now()
-    report = ((extra.get("report") or {}).get("text") or last_message or "").strip()
 
-    probe = Evidence(runtime_outcome=RUNTIME_COMPLETED, end_evidence=END_SUBAGENT_STOP, ended_ts=now,
-                     end_exact=True, agent_id=agent_id, agent_transcript=agent_transcript)
+    probe = Evidence(runtime_outcome=RUNTIME_COMPLETED, end_evidence=END_SUBAGENT_STOP,
+                     ended_ts=observed["ts"], end_exact=True, agent_id=agent_id,
+                     agent_transcript=agent_transcript)
     harvest, own = _harvest(pending, probe)
-    if not report and harvest is not None and harvest.handback_report:
-        report = harvest.handback_report.strip()
+    report, _source = select_report(extra, None, harvest, last_message, SOURCE_LAST_MESSAGE)
     reported = classify_outcome(report) if report else None
     if reported in ("ok", "partial"):
         touched = files_touched(state_dir, pending, agent_id, harvest, own, project_root)
@@ -719,33 +831,88 @@ def record_stop(dirs: Iterable[Path], *, agent_id: str | None, last_message: str
     else:
         gate = gate_not_run(f"the Run did not finish with a reported success (outcome: {reported or 'unknown'})")
 
-    update_pending(
-        state_dir, pending.run_id,
-        stop={"ts": now, "last_message": last_message or "", "agent_transcript": agent_transcript,
-              "stop_hook_active": bool(stop_hook_active)},
-        gate=gate,
-    )
+    update_pending(state_dir, pending.run_id, stop=observed, gate=gate)
     return gate.get("summary")
 
 
+def _stop_of(pending: PendingRun) -> dict[str, Any] | None:
+    stop = (pending.extra or {}).get("stop")
+    return stop if isinstance(stop, dict) and stop.get("ts") else None
+
+
+def _carried_on(stop: dict[str, Any]) -> bool:
+    """True when the runtime listed the agent as running well after this stop."""
+    return bool(stop.get("seen_running_after"))
+
+
+def _note_still_running(state_dir: Path, pending: PendingRun, stop: dict[str, Any],
+                        now: datetime | None = None) -> None:
+    """The runtime lists the agent as running. If that is well after its last
+    observed stop, the stop did not end the Run, and the record says so."""
+    if _carried_on(stop):
+        return
+    seen = _parse_ts(stop.get("ts"))
+    moment = now or datetime.now(timezone.utc)
+    if seen is None or moment - seen < STOP_CONFIRM_GRACE:
+        return
+    update_pending(state_dir, pending.run_id, stop={**stop, "seen_running_after": moment.isoformat()})
+
+
 def _evidence_from_stop(pending: PendingRun, *, session_id: str, run_gate: bool = True) -> Evidence | None:
-    """Evidence for a background Run that has a stop observation."""
-    extra = pending.extra or {}
-    stop = extra.get("stop")
-    if not isinstance(stop, dict) or not stop.get("ts"):
+    """Evidence for a background Run whose stop the runtime has confirmed: it
+    was seen to stop, and the runtime no longer lists it."""
+    stop = _stop_of(pending)
+    if stop is None:
         return None
-    report = ((extra.get("report") or {}).get("text") or stop.get("last_message") or "") or None
+    extra = pending.extra or {}
     return Evidence(
         runtime_outcome=RUNTIME_COMPLETED,
         end_evidence=END_SUBAGENT_STOP,
         ended_ts=str(stop["ts"]),
         end_exact=True,
-        report_text=report,
+        report_text=stop.get("last_message") or None,
+        report_source=SOURCE_LAST_MESSAGE,
         agent_id=extra.get("agent_id"),
         agent_transcript=stop.get("agent_transcript"),
         session_id=session_id,
         gate=extra.get("gate") if isinstance(extra.get("gate"), dict) else None,
         run_gate=run_gate,
+    )
+
+
+def _evidence_after_unconfirmed_stop(state_dir: Path, pending: PendingRun, *, session_id: str,
+                                     end_evidence: str, carried_on_outcome: str,
+                                     carried_on_reason: str) -> Evidence | None:
+    """Evidence for a Run that was seen to stop, where nothing confirmed that
+    the stop was its end. None when no stop was seen at all.
+
+    The stop supplies the report, and with it the reported outcome. It does
+    not supply an end time: the Run is closed with "ended by", an upper bound.
+    If the runtime listed the agent as running after that stop, the stop did
+    not end the Run. What it said then is kept as the Run's output, and the
+    outcome is the caller's: the Run was still going when it was last seen.
+    """
+    stop = _stop_of(pending)
+    if stop is None:
+        return None
+    extra = pending.extra or {}
+    last = stop.get("last_message") or None
+    if _carried_on(stop):
+        return _unobserved(state_dir, pending, session_id=session_id, end_evidence=end_evidence,
+                           outcome=carried_on_outcome, reason=carried_on_reason,
+                           report_text=last, agent_transcript=stop.get("agent_transcript"))
+    return Evidence(
+        runtime_outcome=RUNTIME_COMPLETED,
+        end_evidence=end_evidence,
+        ended_ts=_now(),
+        end_exact=False,
+        report_text=last,
+        report_source=SOURCE_LAST_MESSAGE,
+        agent_id=extra.get("agent_id"),
+        agent_transcript=stop.get("agent_transcript"),
+        session_id=session_id,
+        gate=extra.get("gate") if isinstance(extra.get("gate"), dict) else None,
+        run_gate=False,
     )
 
 
@@ -768,8 +935,14 @@ def _budget_or_recording_cause(state_dir: Path, pending: PendingRun) -> tuple[st
 
 
 def _unobserved(state_dir: Path, pending: PendingRun, *, session_id: str, end_evidence: str,
-                outcome: str, reason: str) -> Evidence:
-    """Evidence for a Run that is over although nobody saw how it ended."""
+                outcome: str, reason: str, report_text: str | None = None,
+                agent_transcript: str | None = None) -> Evidence:
+    """Evidence for a Run that is over although nobody saw how it ended.
+
+    `report_text` is what the agent said at a stop that did not end the Run,
+    when there was one. It is kept as the Run's output and does not change the
+    outcome.
+    """
     cause = _budget_or_recording_cause(state_dir, pending)
     if cause is not None:
         outcome, reason = cause
@@ -778,7 +951,10 @@ def _unobserved(state_dir: Path, pending: PendingRun, *, session_id: str, end_ev
         end_evidence=end_evidence,
         ended_ts=_now(),
         end_exact=False,
+        report_text=report_text,
+        report_source=SOURCE_LAST_MESSAGE if report_text else None,
         agent_id=(pending.extra or {}).get("agent_id"),
+        agent_transcript=agent_transcript,
         session_id=session_id,
         outcome_override=outcome,
         failure_reason=reason,
@@ -833,10 +1009,12 @@ def settle_turn(dirs: Iterable[Path], session_id: str, background_tasks: Any) ->
     """The end of a turn (Stop).
 
     `background_tasks` is the runtime's own list of what is still in flight.
-    A background Run it lists is left alone. One it no longer lists is over.
-    When the list is absent the runtime could not be asked, so only Runs with
-    a stop observation are written. A foreground dispatch still pending here
-    never returned a result.
+    A background Run it lists is left alone. One it no longer lists is over,
+    and that is what confirms its last observed stop was the end. When the
+    list is absent the runtime could not be asked. A stop alone does not show
+    that a Run ended, so background Runs then wait for the session to end.
+    A dispatch the session waited on that is still pending here never
+    returned a result.
     """
     listed: set[str] | None = None
     if isinstance(background_tasks, list):
@@ -846,15 +1024,23 @@ def settle_turn(dirs: Iterable[Path], session_id: str, background_tasks: Any) ->
         extra = pending.extra or {}
         project_root = project_root_of(state_dir, pending)
         if extra.get("background"):
-            agent_id = extra.get("agent_id")
-            if listed is not None and agent_id in listed:
+            if listed is None:
                 continue
-            evidence = _evidence_from_stop(pending, session_id=session_id)
-            if evidence is None:
-                if listed is None:
-                    continue
+            stop = _stop_of(pending)
+            if extra.get("agent_id") in listed:
+                if stop is not None:
+                    _note_still_running(state_dir, pending, stop)
+                continue
+            if stop is None:
                 evidence = _unobserved(state_dir, pending, session_id=session_id, end_evidence=END_NOT_LISTED,
                                        outcome=OUTCOME_UNKNOWN, reason=REASON_NOT_LISTED)
+            elif _carried_on(stop):
+                evidence = _unobserved(state_dir, pending, session_id=session_id, end_evidence=END_NOT_LISTED,
+                                       outcome=OUTCOME_UNKNOWN, reason=REASON_CARRIED_ON,
+                                       report_text=stop.get("last_message") or None,
+                                       agent_transcript=stop.get("agent_transcript"))
+            else:
+                evidence = _evidence_from_stop(pending, session_id=session_id)
         else:
             evidence = _unobserved(state_dir, pending, session_id=session_id, end_evidence=END_TURN_ENDED,
                                    outcome=OUTCOME_UNKNOWN, reason=REASON_TURN_ENDED)
@@ -867,14 +1053,20 @@ def settle_turn(dirs: Iterable[Path], session_id: str, background_tasks: Any) ->
 def settle_session_end(dirs: Iterable[Path], session_id: str) -> list[Written]:
     """The session was seen to end. Everything it still has pending is over.
 
-    A Run with a stop observation is written from it. The rest were still
-    running when the session ended, and are recorded as interrupted. No gate
-    runs here: the runtime gives this hook very little time.
+    A Run that was seen to stop is written from that stop, with the session's
+    end as "ended by": nothing confirmed the stop was the end, so its time is
+    not recorded as exact. A Run that was running after its last stop, or
+    that never stopped, was still running when the session ended, and is
+    recorded as interrupted. No gate runs here: the runtime gives this hook
+    very little time.
     """
     dirs = list(dirs)
     written: list[Written] = []
     for state_dir, pending in session_pendings(dirs, session_id):
-        evidence = _evidence_from_stop(pending, session_id=session_id, run_gate=False)
+        evidence = _evidence_after_unconfirmed_stop(
+            state_dir, pending, session_id=session_id, end_evidence=END_SESSION_END,
+            carried_on_outcome=OUTCOME_INTERRUPTED, carried_on_reason=REASON_SESSION_END_AFTER_STOP,
+        )
         if evidence is None:
             evidence = _unobserved(state_dir, pending, session_id=session_id, end_evidence=END_SESSION_END,
                                    outcome=OUTCOME_INTERRUPTED, reason=REASON_SESSION_END)
@@ -883,7 +1075,7 @@ def settle_session_end(dirs: Iterable[Path], session_id: str) -> list[Written]:
         if result is not None:
             written.append(result)
     for state_dir in dirs:
-        _drop_unmatched_stops(state_dir, session_id=session_id)
+        _drop_unmatched(state_dir, session_id=session_id)
     session_index.clear(session_id)
     return written
 
@@ -927,26 +1119,32 @@ def settle_stale(state_dir: Path, *, current_session: str = "", now: datetime | 
                  horizon: timedelta | None = None) -> tuple[list[Written], list[PendingRun]]:
     """Other sessions' pending Runs, looked at when a session starts.
 
-    A Run with a stop observation is written from it. A Run with none is left
-    pending: age alone says nothing about whether it is still running. Past the
-    horizon it is recorded as `unknown`, with no invented duration. Returns
-    `(written, still_unresolved)`.
+    Another session starting says nothing about whether those Runs are still
+    going: the session they belong to may be open in another window. So
+    nothing is written here before the horizon, whether or not a stop was
+    seen. A stop is an attempt, and only the Run's own session can confirm it.
+    Past the horizon a Run is closed with what is known: from its last stop
+    when there was one, otherwise as `unknown`, and never with an invented
+    end time. Returns `(written, still_unresolved)`.
     """
     now = now or datetime.now(timezone.utc)
     state_dir = Path(state_dir)
     written: list[Written] = []
     unresolved: list[PendingRun] = []
-    _drop_unmatched_stops(state_dir, older_than=now - (horizon if horizon is not None else DEFAULT_HORIZON))
+    _drop_unmatched(state_dir, older_than=now - (horizon if horizon is not None else DEFAULT_HORIZON))
     for pending in iter_pending(state_dir):
         if current_session and pending.session_id == current_session:
             continue
         project_root = project_root_of(state_dir, pending)
-        evidence = _evidence_from_stop(pending, session_id=pending.session_id, run_gate=False)
+        limit = horizon if horizon is not None else horizon_for(project_root)
+        if _age(pending, now) <= limit:
+            unresolved.append(pending)
+            continue
+        evidence = _evidence_after_unconfirmed_stop(
+            state_dir, pending, session_id=pending.session_id, end_evidence=END_HORIZON,
+            carried_on_outcome=OUTCOME_UNKNOWN, carried_on_reason=REASON_CARRIED_ON,
+        )
         if evidence is None:
-            limit = horizon if horizon is not None else horizon_for(project_root)
-            if _age(pending, now) <= limit:
-                unresolved.append(pending)
-                continue
             evidence = _unobserved(state_dir, pending, session_id=pending.session_id, end_evidence=END_HORIZON,
                                    outcome=OUTCOME_UNKNOWN, reason=REASON_HORIZON)
         result = _write_or_quarantine(pending, state_dir=state_dir, project_root=project_root, evidence=evidence)
@@ -959,8 +1157,9 @@ def settle_by_operator(state_dir: Path, *, older_than: timedelta = timedelta(0),
                        now: datetime | None = None, dry_run: bool = False) -> list[Written]:
     """`metaensemble reconcile`: a person decides the pending Runs are over.
 
-    A Run with a stop observation is written from it. The rest are recorded as
-    `unknown`: the operator knows they are over, not how they ended.
+    A Run that was seen to stop is written from that stop, with "ended by"
+    now. The rest are recorded as `unknown`: the operator knows they are
+    over, not how they ended.
     """
     now = now or datetime.now(timezone.utc)
     state_dir = Path(state_dir)
@@ -973,7 +1172,10 @@ def settle_by_operator(state_dir: Path, *, older_than: timedelta = timedelta(0),
                                    executor_id=pending.executor_id, task_id=pending.task_id,
                                    outcome=OUTCOME_UNKNOWN, reason=REASON_OPERATOR))
             continue
-        evidence = _evidence_from_stop(pending, session_id=pending.session_id, run_gate=False) or _unobserved(
+        evidence = _evidence_after_unconfirmed_stop(
+            state_dir, pending, session_id=pending.session_id, end_evidence=END_OPERATOR,
+            carried_on_outcome=OUTCOME_UNKNOWN, carried_on_reason=REASON_CARRIED_ON,
+        ) or _unobserved(
             state_dir, pending, session_id=pending.session_id, end_evidence=END_OPERATOR,
             outcome=OUTCOME_UNKNOWN, reason=REASON_OPERATOR)
         result = _write_or_quarantine(pending, state_dir=state_dir, project_root=project_root_of(state_dir, pending),

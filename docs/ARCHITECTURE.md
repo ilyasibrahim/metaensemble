@@ -241,11 +241,13 @@ CREATE TABLE runs (
   verified_state         TEXT,          -- verified | failed | partial | not_run
   end_evidence           TEXT,          -- which observation closed the Run (§8.1)
   end_exact              INTEGER,       -- 1: ended_ts is the observed end; 0: "ended by", an upper bound
-  tokens_source          TEXT,          -- result | transcript | estimate
+  tokens_source          TEXT,          -- transcript | transcript_plus_last_request
+                                        --   | result_last_request | estimate
   writer_version         TEXT,          -- framework version that wrote the row
   runtime_version        TEXT,          -- runtime version that produced the Run
   agent_id               TEXT,          -- the runtime's id for the subagent
-  session_id             TEXT           -- the session that dispatched it
+  session_id             TEXT,          -- the session that dispatched it
+  tool_use_id            TEXT           -- the runtime's id for the dispatch call itself
 );
 ```
 
@@ -339,24 +341,26 @@ Hooks live in `metaensemble/hooks/`. Each is a Python script with no model calls
 
 | Event | Hook | Behavior |
 |---|---|---|
-| SessionStart | `session_start.py` | Load the Registry summary into Coordinator context and inject the 5-hour window status. Write the pending Runs of *other* sessions that were seen to stop, leave the rest pending, and say how many are unresolved. Outside a project: plan telemetry only, plus one line when the folder was adopted by an earlier version. |
+| SessionStart | `session_start.py` | Load the Registry summary into Coordinator context and inject the 5-hour window status. Leave the pending Runs of *other* sessions pending, whether or not they were seen to stop, and say how many are unresolved: another session starting says nothing about whether theirs still run. Only a Run past the horizon is closed here. Outside a project: plan telemetry only, plus one line when the folder was adopted by an earlier version or carries an adoption record made elsewhere. |
 | PreToolUse (Task / Agent) | `pre_task.py` | Resolve the target Manifest. Validate it against the schema. Run the cost gate (see §9). A BLOCK rides the runtime's native permission surface — `hookSpecificOutput.permissionDecision: "deny"` with the full decision surface as `permissionDecisionReason`, plus the legacy `decision: "block"` / `reason` pair for older runtimes — so the Coordinator receives the four structured options inline as a proper denial instead of a generic hook error. On NOTIFY *or* BLOCK the same options are also persisted to `state/notifies/<session>-<ts>.json` or `state/blocks/<session>-<ts>.json` as the machine-readable record. On a dispatch that proceeds, write the pending record `state/pending/<run_id>.json`. |
 | PreToolUse (Write / Edit / MultiEdit / NotebookEdit) | `file_event.py` | A write that carries the runtime's agent id was made by a dispatched Executor: if it resolves outside the project root it is refused with a recovery message. A write without one was made by the main session and is not restricted, with one exception: while a typed `/dispatch` command is being handled and no Run is in flight, direct file edits are refused so that the Coordinator spawns an Executor and produces a Ledger row. Only text the Principal typed counts as a command; tool output that happens to contain the same words does not. |
-| PostToolUse (Task / Agent) | `post_task.py` | A **background launch** (`status: async_launched`) only tells the hook the runtime's id for the subagent: it is tied to the pending record and nothing is written. **Any other result** is the delivered outcome of a dispatch the session waited on, and the Run is written now (§8.1). The result finds its Run by `tool_use_id`, never by "the newest pending Run of the session". |
+| PostToolUse (Task / Agent) | `post_task.py` | A **background launch** (`status: async_launched`) only tells the hook the runtime's id for the subagent: it is tied to the pending record and nothing is written. **Any other result** is the delivered outcome of a dispatch the session waited on, and the Run is written now (§8.1). The result finds its Run by `tool_use_id`, never by "the newest pending Run of the session". A result whose id matches no pending Run is never given to another one: if its Run is already recorded this is a second delivery, recognized by the id the Run keeps, and otherwise it is logged. Only a runtime that sends no id at all is matched by prompt and Role, and only to the single dispatch that fits. |
 | PostToolUseFailure (Task / Agent) | `post_task.py` | A dispatch that fails never reaches PostToolUse. Its Run is written as failed, with the runtime's error as the evidence. |
-| PostToolUse (SubagentHandback) | `post_task.py` | A subagent can deliver its report through the hand-back tool instead of its last message. The report is stored on the pending record of the subagent that made the call. |
+| PostToolUse (SubagentHandback) | `post_task.py` | A subagent can deliver its report through the hand-back tool instead of its last message. The report is stored on the pending record of the subagent that made the call. For a dispatch the session waits on, the Run is not yet tied to an agent at that point, so the report is held and used when the result arrives. |
 | PostToolUse (Write / Edit / MultiEdit / NotebookEdit) | `file_event.py` | Record the file event under the agent id that made it, so the Run can persist `files_touched_json` and `tool_use_json`. A main-session write is never attributed to a Run. |
 | PostToolUse (Write) | `deliverable_sync.py` | If a Deliverable was written under the project's report root (the `report_root` in `install-decisions.yaml`; `.metaensemble/reports/` for greenfield projects, an existing convention such as `.claude/reports/` otherwise), register its path in the deliverables index. |
 | SubagentStart | `subagent_start.py` | Hand a standing Executor a short history of its own Runs, through the runtime's channel for adding context to a subagent (§14). A fresh Executor gets none. |
 | SubagentStop | `subagent_stop.py` | A stop is a stop *attempt*: another hook can block it, and the subagent then carries on. So nothing is written to the Ledger here. The hook stores what it saw on the pending record of a background Run: when, the last message, the subagent's transcript, and the gate's result (§10). A later stop overwrites it. Never blocks. |
-| Stop | `session_summary.py` | For each background Run of this session: if the runtime still lists the agent as running, leave it; if not, write it (§8.1). Render the session digest: Executors active, Runs recorded, outputs, window % consumed. |
-| SessionEnd | `session_end.py` | The session was seen to end, so every Run it still has pending is over. Write each one. A session that is only cleared or resumed is not taken as an end. |
+| Stop | `session_summary.py` | For each background Run of this session: if the runtime still lists the agent as running, leave it; if it no longer does, the Run is over and its last stop was the end, so write it (§8.1). If the runtime sent no list, nothing confirms a stop, and the Run waits for the session to end. Render the session digest: Executors active, Runs recorded, outputs, window % consumed. |
+| SessionEnd | `session_end.py` | The session was seen to end, so every Run it still has pending is over. Write each one: from its last stop when it had one, as interrupted when it was still running. A session that is only cleared or resumed is not taken as an end. |
 
 Hooks register for both `Task` and `Agent` matchers. The agent runtime's subagent-dispatch tool has been called both names across versions; matching both ensures hooks fire regardless of which name the current runtime uses. The hook scripts accept either `tool_name` value.
 
 Every hook is fast, idempotent, and errors are logged to the project's `.metaensemble/hooks/log.jsonl` for debugging (to `~/.metaensemble/hooks/log.jsonl` when no project is in play).
 
-The order and the fields these hooks rely on were observed on Claude Code 2.1.334. For a dispatch the session waits on, the runtime sends PreToolUse, SubagentStart, SubagentStop, then PostToolUse with the completed result. For a background dispatch it sends PreToolUse, PostToolUse with the launch, SubagentStart, the parent's Stop with the agent still listed in `background_tasks`, SubagentStop, and a later Stop with the agent no longer listed. On a runtime that sends no `status` on an Agent result, the result is treated as delivered and the Run is written at PostToolUse. On one that sends no agent id on a subagent's tool calls, files are not attributed. Nothing is guessed.
+The order and the fields these hooks rely on were observed on Claude Code 2.1.334. For a dispatch the session waits on, the runtime sends PreToolUse, SubagentStart, SubagentStop, then PostToolUse with the completed result. For a background dispatch it sends PreToolUse, PostToolUse with the launch, SubagentStart, the parent's Stop with the agent still listed in `background_tasks`, SubagentStop, and a later Stop with the agent no longer listed.
+
+Support is decided by what an event carries, not by the runtime's version number. On a version that was not tested the hooks behave the same way: an event that carries the fields they read is recorded as on a tested version. Where a field is missing, the hooks do less and never guess. With no `status` on an Agent result, the result is treated as delivered and the Run is written at PostToolUse. With no agent id on a subagent's tool calls, files are not attributed. With no `background_tasks` on Stop, no stop is confirmed and background Runs are written when the session ends. With no id on the dispatch result, the result is matched only to the single dispatch that fits. Each Run records the runtime version that produced it.
 
 ### 8.1 Recording a Run — on evidence, once
 
@@ -366,20 +370,26 @@ The PreToolUse hook writes a pending record before the runtime spawns the Task. 
 |---|---|---|---|
 | `tool_result` | The dispatch's own result arrived. | From the delivered report: `ok`, `partial` or `failed`. `unknown` if it delivered none. | The observed end. |
 | `tool_failure` | The runtime reported the dispatch failed. | `failed` | The observed end. |
-| `subagent_stop` | A background agent was seen to stop, and the runtime no longer lists it (or its session ended). | From the delivered report. | The time of the stop. |
-| `not_listed` | The runtime no longer lists a background agent, and no stop was seen. | `unknown` | "Ended by": now. |
+| `subagent_stop` | A background agent was seen to stop, and at a later turn end the runtime no longer lists it. | From the delivered report. | The time of the stop. |
+| `not_listed` | The runtime no longer lists a background agent, and no stop was seen, or it was seen running after its last one. | `unknown` | "Ended by": now. |
 | `turn_ended` | The turn ended and a dispatch the session waited on never returned. | `unknown` | "Ended by": now. |
-| `session_end` | The session was seen to end with the Run still running. | `interrupted` | "Ended by": now. |
-| `horizon` | Another session's Run, with nothing observed for seven days. | `unknown` | "Ended by": now. |
-| `operator` | A person ran `metaensemble reconcile`. | `unknown` | "Ended by": now. |
+| `session_end` | The session was seen to end. | From the report, when the Run was seen to stop and nothing showed it carried on. `interrupted` when it was still running. | "Ended by": now. |
+| `horizon` | Another session's Run, with nothing confirmed for seven days. | From the report of its last stop when it had one, otherwise `unknown`. | "Ended by": now. |
+| `operator` | A person ran `metaensemble reconcile`. | The same as at the horizon. | "Ended by": now. |
 
-`end_exact` is 1 where `ended_ts` is the observed end and 0 where it is an upper bound. An `unknown`, `interrupted` or `not_listed` Run is refined to `budget_exceeded` when the parent transcript holds a budget-kill marker, and to `recording_failed` when the hook log shows that writing its result failed.
+`end_exact` is 1 where `ended_ts` is the observed end and 0 where it is an upper bound. Only the first three rows give an exact end. An `unknown` or `interrupted` Run is refined to `budget_exceeded` when the parent transcript holds a budget-kill marker, and to `recording_failed` when the hook log shows that writing its result failed.
 
-Three rules follow from writing on evidence:
+Four rules follow from writing on evidence:
 
 - **Age is not evidence.** A pending Run is never closed because time has passed, short of the horizon (seven days by default; `lifecycle.unresolved_horizon_days` in `budgets.yaml`). A background agent can run for hours, and another session's Run may still be going.
-- **A stop is not the end.** It is stored, and the Run is written when the runtime stops listing the agent. A blocked stop therefore needs no special case: the later stop overwrites the earlier one, and the Run is written once, with the final report.
-- **The same record whatever the order.** Writing is keyed by `run_id` and `append_run` inserts under `ON CONFLICT(run_id) DO NOTHING`. An event handled twice, or after the Run is written, changes nothing. A stop handled before the launch that ties its agent to the Run is held and attached when the launch is recorded.
+- **A stop is not the end until the Run's own session confirms it.** A stop is stored. What confirms it is a later turn end of the same session at which the runtime no longer lists the agent. A blocked stop therefore needs no special case: the later stop overwrites the earlier one, and the Run is written once, with the final report. Nothing else confirms a stop: not another session starting, and not a turn end for which the runtime sent no list.
+- **An unconfirmed stop gives a report, not an end time.** When the session ends, or the horizon passes, after a stop that was never confirmed, the stop still supplies what the agent reported. Its time is not recorded as the end: the Run is closed with "ended by". If the runtime listed the agent as running well after that stop, the stop did not end the Run, and the Run is recorded as still going when it was last seen (`interrupted` at a session's end, `unknown` otherwise), with what it said then kept as its output.
+- **The same record whatever the order.** Writing is keyed by `run_id` and `append_run` inserts under `ON CONFLICT(run_id) DO NOTHING`. An event handled twice, or after the Run is written, changes nothing, and a result delivered twice is never given to another dispatch. A stop or a handed-back report that is handled before its Run is tied to the agent is held and attached when it is.
+
+Two more rules decide what a row says.
+
+- **The report is what was handed back.** A subagent that uses the hand-back tool delivers its report through that call. What the runtime then returns as the result's content, and as the last message at its stop, is a short note or closing text. So a handed-back report is the Run's report whenever one is known: stored by the hook, held until the agent was known, or read from the agent's own transcript. The row's `deliverable_ref` says where the report came from (`handback`, `result`, `last_message`).
+- **Token totals are for the Run.** The usage a dispatch result carries covers its final request only. The Run's totals come from the agent's own transcript, counted once per message (`tokens_source: transcript`). If the transcript did not yet hold the final request when the result arrived, that request is added once (`transcript_plus_last_request`). With no transcript of the agent's own, the final request is all there is and is labelled as such (`result_last_request`); with nothing at all the figure is an estimate. The session's own transcript is never summed in: it holds other agents' work too.
 
 A pending record the Ledger refuses — the insert raises, for example on a reference to a row that no longer exists — is moved to `<state>/pending/quarantine/<run_id>.json` rather than retried at every hook. The hook log records `pending-run-quarantined` with the destination path, and nothing scans the quarantine directory, so one bad record can neither fail every later hook nor generate a permanent error-log drip.
 
