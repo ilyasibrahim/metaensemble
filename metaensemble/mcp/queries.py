@@ -363,9 +363,28 @@ def ledger_stats() -> dict:
     carries the telemetry-scope note from `window_burn`.
     """
     outcomes = outcome_counts()
-    return {
+    stats = {
         "total_runs": sum(outcomes.values()),
         "outcome_counts": outcomes,
         "top_executors": top_executors(limit=5),
         "window": window_burn(),
     }
+    note = no_project_note()
+    if note:
+        stats["note"] = note
+    return stats
+
+
+def no_project_note() -> str | None:
+    """Why there is no Ledger to read here, or None when there is a project.
+
+    Outside an adopted project every query answers with an empty result. This
+    says why, so an empty answer is not read as "no Runs".
+    """
+    try:
+        hooks_common.state_dir()
+    except hooks_common.NoProject as exc:
+        return f"No Ledger is being read: {exc}."
+    except Exception:  # nosec B110 - a note that cannot be worked out is simply absent
+        return None
+    return None

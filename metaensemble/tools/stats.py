@@ -22,9 +22,10 @@ from metaensemble.hooks._common import (  # noqa: E402
 from metaensemble.lib.ledger import Ledger  # noqa: E402
 
 
-# PERFORMANCE.md §5.1: measured on schema 001–003 with fully populated
-# rows — the worst realistic case. Shown for comparison, not enforced.
-EXPECTED_KIB_PER_RUN = 1.6
+# PERFORMANCE.md §5.1: measured on the current schema with every column
+# populated, from a Run with no check findings to one with findings on all
+# five axes. Shown for comparison, not enforced.
+EXPECTED_KIB_PER_RUN = "1.3 to 4.3"
 TOP_EXECUTOR_LIMIT = 5
 
 
@@ -101,7 +102,7 @@ def render() -> str:
         f"| Total | {_kib(total_size)} |",
         "",
         f"- Growth: {kib_per_run:.1f} KiB/Run "
-        f"(PERFORMANCE.md §5.1 measured ~{EXPECTED_KIB_PER_RUN} KiB/Run)",
+        f"(PERFORMANCE.md §5.1 measured {EXPECTED_KIB_PER_RUN} KiB/Run, by how much the check stored)",
         "",
         f"### Top Executors by Run count (max {TOP_EXECUTOR_LIMIT})",
         "",

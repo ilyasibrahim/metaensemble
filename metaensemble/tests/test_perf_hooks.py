@@ -130,3 +130,33 @@ def test_deliverable_sync_meets_p95(populated):
 def test_session_summary_meets_p95(populated):
     p95 = _measure_hook_p95("session_summary.py", {}, populated)
     assert p95 < P95_BUDGET_MS, f"session_summary p95={p95:.1f}ms exceeds {P95_BUDGET_MS}ms"
+
+
+# The hooks added with evidence-based recording carry the same budget.
+
+def test_subagent_start_meets_p95(populated):
+    payload = {"agent_id": "agent-perf", "agent_type": "backend", "session_id": "perf-session"}
+    p95 = _measure_hook_p95("subagent_start.py", payload, populated)
+    assert p95 < P95_BUDGET_MS, f"subagent_start p95={p95:.1f}ms exceeds {P95_BUDGET_MS}ms"
+
+
+def test_subagent_stop_meets_p95(populated):
+    payload = {"agent_id": "agent-perf", "session_id": "perf-session", "last_assistant_message": "done"}
+    p95 = _measure_hook_p95("subagent_stop.py", payload, populated)
+    assert p95 < P95_BUDGET_MS, f"subagent_stop p95={p95:.1f}ms exceeds {P95_BUDGET_MS}ms"
+
+
+def test_session_end_meets_p95(populated):
+    payload = {"session_id": "perf-session", "reason": "other"}
+    p95 = _measure_hook_p95("session_end.py", payload, populated)
+    assert p95 < P95_BUDGET_MS, f"session_end p95={p95:.1f}ms exceeds {P95_BUDGET_MS}ms"
+
+
+def test_file_event_meets_p95(populated):
+    payload = {
+        "hook_event_name": "PostToolUse", "tool_name": "Write", "session_id": "perf-session",
+        "agent_id": "agent-perf", "tool_input": {"file_path": str(populated / "x.py")},
+        "tool_response": {"type": "create"},
+    }
+    p95 = _measure_hook_p95("file_event.py", payload, populated)
+    assert p95 < P95_BUDGET_MS, f"file_event p95={p95:.1f}ms exceeds {P95_BUDGET_MS}ms"

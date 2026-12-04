@@ -33,6 +33,7 @@ from metaensemble.hooks._common import (  # noqa: E402
     read_input,
 )
 from metaensemble.lib.config import effective_capacity_tokens, load_budget_config  # noqa: E402
+from metaensemble.lib.continuity import pending_line  # noqa: E402
 from metaensemble.lib.ledger import Ledger  # noqa: E402
 from metaensemble.lib.native_state import (  # noqa: E402
     SevenDayLine,
@@ -257,6 +258,7 @@ def _format_digest(
     session_me_tokens: int,       # window-scoped MetaEnsemble Ledger tokens
     session_main_lifetime: int = 0,  # session-lifetime main agent tokens
     gate_notes: list[str] | None = None,
+    pending: str | None = None,   # dispatches that are not in the Ledger yet
 ) -> str:
     # `runs` is None outside an adopted project: the plan-usage lines are
     # user-level telemetry and are shown everywhere; the project lines need a
@@ -300,7 +302,9 @@ def _format_digest(
         if report.note:
             lines.append(f"- Note: {report.note}")
         return "\n".join(lines)
-    lines.append(f"- Runs completed this session: {runs}")
+    lines.append(f"- Runs recorded this session: {runs}")
+    if pending:
+        lines.append(f"- Pending: {pending}")
     lines.append(f"- Executors active this session: {distinct_executors}")
     if report.note:
         lines.append(f"- Note: {report.note}")
@@ -414,6 +418,7 @@ def _run() -> int:
             session_me_tokens=session_me_window,
             session_main_lifetime=session_main_lifetime,
             gate_notes=gate_notes,
+            pending=pending_line(ctx.state_dir),
         )
         emit({"continue": True, "systemMessage": digest})
         ledger.close()

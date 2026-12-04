@@ -538,8 +538,11 @@ class Ledger:
                     piece += f" DEFAULT {default}"
             column_defs.append(piece)
         cols = ", ".join(names)
+        # Every interpolated name comes from this database's own
+        # `PRAGMA table_info(runs)`; no value from outside is placed in the
+        # statement. Not an injection surface.
         script = (
-            "BEGIN;\n"
+            "BEGIN;\n"  # nosec B608
             f"CREATE TABLE runs_v4 ({', '.join(column_defs)});\n"
             f"INSERT INTO runs_v4 ({cols}) SELECT {cols} FROM runs;\n"
             "DROP TABLE runs;\n"
@@ -625,7 +628,9 @@ class Ledger:
         placeholders = ", ".join("?" for _ in _RUN_COLUMNS)
         with self.transaction() as conn:
             cur = conn.execute(
-                f"INSERT INTO runs ({', '.join(_RUN_COLUMNS)}) VALUES ({placeholders}) "
+                # The column names are the `Run` dataclass's own field names
+                # and every value is bound. Not an injection surface.
+                f"INSERT INTO runs ({', '.join(_RUN_COLUMNS)}) VALUES ({placeholders}) "  # nosec B608
                 "ON CONFLICT(run_id) DO NOTHING",
                 tuple(getattr(run, name) for name in _RUN_COLUMNS),
             )
@@ -768,7 +773,7 @@ class Ledger:
         """O(N) single-pass aggregate over runs; rides no index by design.
 
         `GROUP BY outcome` has no supporting index (verified: `SCAN runs`
-        + temp b-tree), but the result set is bounded by the six
+        + temp b-tree), but the result set is bounded by the seven
         ALLOWED_RUN_OUTCOMES literals (R5), so the output never grows
         with Ledger size. Principal-invoked stats surface only — never
         called from hooks, so the R7 latency budget does not apply.

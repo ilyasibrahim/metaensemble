@@ -323,3 +323,16 @@ def test_clamp_limit_bounds():
     assert queries._clamp_limit(0) == 1
     assert queries._clamp_limit(50) == 50
     assert queries._clamp_limit("not-an-int") == 1
+
+
+def test_outside_an_adopted_project_the_answer_is_empty_and_says_why(tmp_path, monkeypatch):
+    """No project is not the same as no Runs, and must not read like it."""
+    monkeypatch.delenv("METAENSEMBLE_STATE_DIR", raising=False)
+    monkeypatch.delenv("CLAUDE_PROJECT_DIR", raising=False)
+    monkeypatch.chdir(tmp_path)
+
+    assert queries.recent_runs() == []
+    stats = queries.ledger_stats()
+    assert stats["total_runs"] == 0
+    assert "not inside a project that has adopted MetaEnsemble" in stats["note"]
+    assert list(tmp_path.iterdir()) == [], "a read created state in a folder that never adopted the framework"
