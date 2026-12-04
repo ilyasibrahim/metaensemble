@@ -292,10 +292,31 @@ def _check_test_count_delta_at_least(
     return False, f"{comparison} < {value}"
 
 
+# The rules ruff applied by default when the first calibration cycle was
+# graded. They are named explicitly so that the grade of a fixed workspace does
+# not change when a newer ruff widens its defaults (ruff 0.17 added `UP035`,
+# which flags the paginator fixture's untouched code).
+_LINT_RULES = "E4,E7,E9,F"
+
+
+def _workspace_configures_ruff(workspace: Path) -> bool:
+    """True when the workspace carries its own ruff configuration."""
+    if (workspace / "ruff.toml").is_file() or (workspace / ".ruff.toml").is_file():
+        return True
+    try:
+        return "[tool.ruff" in (workspace / "pyproject.toml").read_text()
+    except OSError:
+        return False
+
+
 def _check_lint_clean(
     workspace: Path, criterion: dict, criteria: list[dict], baseline: BaselineStats
 ) -> tuple[bool, str]:
-    proc = _run([sys.executable, "-m", "ruff", "check", "."], workspace)
+    cmd = [sys.executable, "-m", "ruff", "check", "."]
+    if not _workspace_configures_ruff(workspace):
+        # A workspace with its own configuration is judged by it.
+        cmd += ["--select", _LINT_RULES]
+    proc = _run(cmd, workspace)
     output = (proc.stdout or "") + (proc.stderr or "")
     if "No module named" in output and "ruff" in output:
         return False, "ruff unavailable in the eval interpreter"

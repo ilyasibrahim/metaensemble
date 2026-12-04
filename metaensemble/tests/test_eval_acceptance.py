@@ -171,6 +171,24 @@ def test_lint_clean(tmp_path):
     assert report.details[0].startswith("FAIL lint_clean — ")
 
 
+def test_lint_clean_does_not_change_with_the_linters_defaults(tmp_path):
+    """The grade of a fixed workspace must be the same on every ruff release.
+
+    Newer ruff releases flag a `typing` import by default (UP035); earlier ones
+    did not. The criterion names its rules, so both agree. A workspace that
+    configures ruff itself is judged by its own configuration.
+    """
+    typing_import = "from typing import Sequence\n\n\ndef f(x: Sequence[int]) -> int:\n    return len(x)\n"
+    plain = _ws(tmp_path / "plain", {"mod.py": typing_import})
+    assert _grade(plain, [{"kind": "lint_clean"}]).passed
+
+    own_rules = _ws(tmp_path / "own", {
+        "mod.py": typing_import,
+        "pyproject.toml": "[tool.ruff.lint]\nselect = [\"UP\"]\n",
+    })
+    assert not _grade(own_rules, [{"kind": "lint_clean"}]).passed
+
+
 def test_file_modified(tmp_path):
     ws = _repo(tmp_path, {"pagination.py": "PAGE = 1\n"})
     (ws / "pagination.py").write_text("PAGE = 2\n", encoding="utf-8")

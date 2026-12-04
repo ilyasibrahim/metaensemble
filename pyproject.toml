@@ -92,6 +92,12 @@ evals = [
   "cassettes/**/*.jsonl",
 ]
 
+[tool.ruff.lint]
+# The rule set this codebase is written against: the rules ruff applied by
+# default up to 0.14. Named explicitly so that `ruff check` gives the same
+# answer on every ruff release; newer releases widen the defaults.
+select = ["E4", "E7", "E9", "F"]
+
 [tool.pytest.ini_options]
 testpaths = ["metaensemble/tests"]
 python_files = ["test_*.py"]
