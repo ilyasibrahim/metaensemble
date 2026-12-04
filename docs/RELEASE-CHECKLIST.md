@@ -1,6 +1,6 @@
 # MetaEnsemble Release Checklist
 
-This checklist is the gate for publishing a release to PyPI (current: `0.3.0`). It exists to
+This checklist is the gate for publishing a release to PyPI (current: `0.4.0`). It exists to
 close the gap between "the source tree passes tests" and "the artifact
 strangers install is the artifact we meant to ship."
 
@@ -11,7 +11,7 @@ strangers install is the artifact we meant to ship."
    ```bash
    python -m build
    python -m venv /tmp/metaensemble-wheel-smoke
-   /tmp/metaensemble-wheel-smoke/bin/python -m pip install dist/metaensemble-0.3.0-py3-none-any.whl
+   /tmp/metaensemble-wheel-smoke/bin/python -m pip install dist/metaensemble-0.4.0-py3-none-any.whl
    /tmp/metaensemble-wheel-smoke/bin/metaensemble --help
    /tmp/metaensemble-wheel-smoke/bin/metaensemble eval --tier replay --cells all
    ```
@@ -62,7 +62,37 @@ strangers install is the artifact we meant to ship."
    Linux container or VM. Do not rely only on unit tests for this gate,
    because the installer writes user-level Claude Code configuration.
 
-6. Run a small live evaluation before making any quality-per-token claim:
+   While the throwaway project is adopted, confirm the adoption boundary
+   with the installed launcher, not the source tree. Drive one dispatch's
+   hooks from a subfolder of the project and one from a folder outside
+   it, and check that the first is recorded in the project, that no
+   `.metaensemble/` appears in the subfolder, and that the second writes
+   nothing under that folder.
+
+6. Exercise the upgrade path from the previous release. In a clean
+   environment, install the previous release, adopt a throwaway project
+   and record a Run with it. Then install this build and run:
+
+   ```bash
+   metaensemble user-setup --layout namespaced
+   metaensemble migrate /path/to/throwaway/project --dry-run
+   metaensemble migrate /path/to/throwaway/project
+   metaensemble migrate /path/to/throwaway/project          # must report nothing to do
+   metaensemble doctor
+   metaensemble migrate /path/to/throwaway/project --rollback
+   ```
+
+   After the rollback, reinstall the previous release and confirm it
+   reads the Ledger and appends to it. A migration that cannot be rolled
+   back to a state the previous release reads does not ship.
+
+7. Record the runtime version the release was tested on. Run one
+   foreground and one background dispatch on the current Claude Code,
+   confirm each produces one Run with the expected `end_evidence`, and
+   set `TESTED_RUNTIME_VERSIONS` in `metaensemble/lib/compat.py`, the
+   README and the system card to that version.
+
+8. Run a small live evaluation before making any quality-per-token claim:
 
    ```bash
    metaensemble eval --tier full --allow-live --cells all --seeds 1 --budget-usd 0.30
@@ -74,10 +104,10 @@ strangers install is the artifact we meant to ship."
    If the run is smaller than 20 live tasks, keep the README and system
    card in workflow/accountability language only.
 
-7. Publish release integrity data:
+9. Publish release integrity data:
 
    ```bash
-   shasum -a 256 dist/metaensemble-0.3.0*
+   shasum -a 256 dist/metaensemble-0.4.0*
    ```
 
    Publish SHA256 digests next to the release artifacts. Prefer Sigstore
@@ -91,11 +121,11 @@ strangers install is the artifact we meant to ship."
    It fires on release publication, or on demand for an existing tag:
    `gh workflow run release.yml -f tag=v<version>`.
 
-8. Verify PyPI from a new virtual environment after upload:
+10. Verify PyPI from a new virtual environment after upload:
 
    ```bash
    python -m venv /tmp/metaensemble-pypi-smoke
-   /tmp/metaensemble-pypi-smoke/bin/python -m pip install metaensemble==0.3.0
+   /tmp/metaensemble-pypi-smoke/bin/python -m pip install metaensemble==0.4.0
    /tmp/metaensemble-pypi-smoke/bin/metaensemble --version
    /tmp/metaensemble-pypi-smoke/bin/metaensemble eval --tier replay --cells all
    ```
@@ -109,14 +139,20 @@ and prints the wheel SHA256 digest.
 
 ## Claim Discipline
 
-For `0.3.0`, public copy may claim:
+For `0.4.0`, public copy may claim:
 
-- persistent Executor identity
-- typed Manifests and strict Briefs
-- append-only Ledger records
+- persistent Executor identity, with a standing Executor handed its own
+  Run history when it is dispatched again
+- typed Manifests, validated before the dispatch runs
+- append-only Ledger records, written once on evidence of how the Run
+  ended, with reported, runtime and verified outcomes kept apart
+- that the hooks act only in a project adopted on the machine
 - local cost gating
-- five-axis deliverable checks: built-in Python runners for Manifest-declared
-  `.py` outputs, and project-configured `axis_commands` for other deliverables
+- five-axis deliverable checks that report each axis as passed, failed,
+  not run or disabled: built-in Python runners for `.py` files, and
+  project-configured `axis_commands` for other files
+- verified snapshots of the Ledger, and a reversible migration from the
+  previous release
 - project memory surfaces recorded at adoption and handed to Manifests as
   typed `role: memory` pointers
 - blocked dispatches delivered through the runtime's native permission surface
@@ -134,8 +170,20 @@ scope — 8 single-context software tasks, USD 0.60/run cap, 5 seeds,
 - the full protocol more than doubles the runtime's default-subagent
   baseline among delegating regimes
 
+The calibration figures above were measured on `0.3.0` and have not
+been re-run. Public copy states that wherever it quotes them.
+
 Public copy must NOT claim quality-per-token superiority over a strong
 single-agent baseline (measured and not supported for the tested task
 class), nor routing accuracy, consensus reliability, cost-gate
 calibration, or any beyond-one-context behavior — none of those are
-measured.
+measured. It must NOT claim:
+
+- that a Brief is required, validated or recorded: it is an optional
+  convention
+- that the Ledger can be rebuilt from a second copy: there is one store,
+  and `metaensemble backup` is how it is protected
+- that an `ok` Run was checked, unless its `verified_state` is `verified`
+- behavior on a Claude Code version other than the tested one, beyond
+  "a Run whose events do not carry what the hooks read is recorded as
+  `unknown`"
