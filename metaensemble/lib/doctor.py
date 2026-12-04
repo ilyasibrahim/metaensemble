@@ -599,8 +599,23 @@ def check_project_state() -> CheckResult:
         )
 
     if not adopted:
-        from metaensemble.lib.project import has_legacy_adoption
+        from metaensemble.lib.project import has_legacy_adoption, has_unrecognized_adoption
 
+        if has_unrecognized_adoption(root):
+            return CheckResult(
+                check_id="C4",
+                title="Project state directory initialized",
+                status="WARN",
+                detail=(
+                    f"{root} carries an adoption record that was not made on this machine (a cloned "
+                    "or copied folder). The hooks do not act here."
+                ),
+                remediation=(
+                    "If you trust this folder, run `metaensemble adopt` here. Adopting means its "
+                    "`.metaensemble/` is trusted, including any check commands in `quality.yaml`, "
+                    "so read that file first."
+                ),
+            )
         if has_legacy_adoption(root):
             return CheckResult(
                 check_id="C4",
@@ -1621,6 +1636,8 @@ def check_state_outside_projects() -> CheckResult:
                 held = "holds a Ledger that cannot be read"
             else:
                 held = "holds no Runs"
+            if stray.unrecognized:
+                held += "; carries an adoption record this machine did not make"
             shown.append(f"{stray.path} ({stray.where}; {held})")
         more = f"; and {len(nearby.strays) - 8} more" if len(nearby.strays) > 8 else ""
         parts.append(
@@ -1644,7 +1661,9 @@ def check_state_outside_projects() -> CheckResult:
             "- A project adopted by an earlier version: run `metaensemble migrate` in it.\n"
             "- A state folder that holds no Runs is a leftover and can be deleted.\n"
             "- One that holds Runs: keep it as an archive, or run `metaensemble adopt` there if "
-            "the folder should be a project."
+            "the folder should be a project.\n"
+            "- One with an adoption record this machine did not make: run `metaensemble adopt` "
+            "there if you trust it."
         ),
     )
 

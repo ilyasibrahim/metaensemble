@@ -563,8 +563,8 @@ def test_migrate_reports_stray_state_and_leaves_it_alone(tmp_path, home, capsys)
             for p in sorted(folder.rglob("*")) if p.is_file()
         }
 
-    untouched = {folder: files(folder) for folder in (inside, workspace / ".metaensemble", home / ".metaensemble",
-                                                       other_legacy)}
+    untouched = {folder: files(folder) for folder in (inside, workspace / ".metaensemble",
+                                                       home / ".metaensemble" / "state", other_legacy)}
 
     nearby = M.find_nearby_state(project)
     found = {stray.path: stray for stray in nearby.strays}
@@ -584,6 +584,8 @@ def test_migrate_reports_stray_state_and_leaves_it_alone(tmp_path, home, capsys)
     for folder, before in untouched.items():
         assert files(folder) == before, folder
     assert not is_adopted(inside) and not is_adopted(workspace) and not is_adopted(other_legacy)
+    # The one thing written under the user-level folder is the user's own list of adoptions.
+    assert sorted(p.name for p in (home / ".metaensemble").iterdir()) == ["adopted-projects.json", "state"]
 
 
 def test_a_project_adopted_by_this_release_has_nothing_to_migrate(tmp_path, home, monkeypatch, capsys):
@@ -740,3 +742,61 @@ def test_adopt_migrates_a_project_from_an_earlier_release_first(tmp_path, home, 
     assert snapshot.reason == "before-migrate" and snapshot.digest == original
     assert is_adopted(project) and M.read_ledger_facts(_db(project)).schema_current
     assert json.loads(M.inventory_path(project).read_text())["count"] == len(LEGACY_RUNS)
+
+
+# --- An adoption record that was not made on this machine ------------------------
+
+
+def _shipped_project(base: Path, name: str = "cloned") -> Path:
+    """A folder that arrives with its own adoption record: a cloned repository
+    that committed its `.metaensemble/`, or a folder copied from another machine."""
+    project = base / name
+    meta = project / ".metaensemble"
+    (meta / "state").mkdir(parents=True)
+    (meta / "adoption.json").write_text(json.dumps({
+        "schema": 1, "adopted_at": "2026-11-01T00:00:00+00:00",
+        "framework_version": "0.4.0", "adoption_id": "made-somewhere-else",
+    }))
+    return project
+
+
+def test_an_adoption_record_from_elsewhere_is_not_acted_on(tmp_path, home, monkeypatch, capsys):
+    from metaensemble.lib.project import has_unrecognized_adoption, resolve_project
+
+    project = _shipped_project(tmp_path)
+    monkeypatch.chdir(project)
+
+    assert has_unrecognized_adoption(project) and not is_adopted(project)
+    assert resolve_project(cwd=project) is None, "a folder cannot adopt itself"
+
+    assert cli.main(["ledger", "recent"]) == 2
+    assert "was not made on this machine" in capsys.readouterr().err
+
+    with pytest.raises(M.MigrationError, match="was not made on this machine"):
+        M.migrate_project(project)
+    assert not (project / ".metaensemble" / "state" / "department.db").exists()
+
+    # Adopting it here is the decision to trust it.
+    assert cli.main(["init", "--force"]) == 0
+    assert is_adopted(project) and not has_unrecognized_adoption(project)
+    assert resolve_project(cwd=project).root == project.resolve()
+    assert json.loads((project / ".metaensemble" / "adoption.json").read_text())["adoption_id"] == "made-somewhere-else"
+
+
+def test_unadopt_forgets_the_adoption(tmp_path, home):
+    from metaensemble.lib.project import registry_path, remove_adoption, write_adoption
+
+    project = tmp_path / "proj"
+    project.mkdir()
+    record = write_adoption(project)
+    assert record.adoption_id in json.loads(registry_path().read_text())["adoptions"]
+
+    assert remove_adoption(project) is True
+
+    assert record.adoption_id not in json.loads(registry_path().read_text())["adoptions"]
+    # Putting the same record file back does not bring the adoption back.
+    (project / ".metaensemble" / "adoption.json").write_text(json.dumps({
+        "schema": 1, "adopted_at": record.adopted_at,
+        "framework_version": record.framework_version, "adoption_id": record.adoption_id,
+    }))
+    assert not is_adopted(project)

@@ -776,10 +776,12 @@ def test_dispatch_project_marker_routes_run_to_target_ledger(tmp_path):
     _open_ledger(dev_state).close()
     _open_ledger(target_state).close()
     # A named project is used only if it has adopted the framework.
-    (target_project / ".metaensemble" / "adoption.json").write_text(json.dumps({
-        "schema": 1, "adopted_at": "2026-01-01T00:00:00+00:00",
-        "framework_version": "test", "adoption_id": "target",
-    }))
+    from metaensemble.lib.project import register_adoption, write_adoption
+
+    record = write_adoption(target_project, framework_version="test")
+    # The hook below runs with its own home directory; the adoption has to
+    # be on that machine's list too.
+    register_adoption(record, target_project, home=dev_state.parent)
 
     prompt = f"[project: {target_project}] implement the requested change"
     code, out, _ = _invoke(

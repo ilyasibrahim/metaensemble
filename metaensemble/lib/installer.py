@@ -3908,7 +3908,8 @@ class DiscoveredProject:
     has_ledger_db: bool
     run_count: int = 0
     last_run_ts: str | None = None
-    # `adopted`: has an adoption record. `needs migrate`: adopted by a version
+    # `adopted`: has an adoption record made on this machine. `needs adopt`:
+    # carries a record made elsewhere. `needs migrate`: adopted by a version
     # before 0.4.0. `stray state`: a state folder and nothing that says the
     # folder was adopted. `not adopted`: none of these.
     status: str = "not adopted"
@@ -4030,11 +4031,13 @@ def prune_missing_projects(home: Path | None = None) -> list[Path]:
 
 def _adoption_status(path: Path) -> str:
     """How a folder stands with respect to adoption. Reads only."""
-    from metaensemble.lib.project import has_legacy_adoption, is_adopted
+    from metaensemble.lib.project import has_legacy_adoption, has_unrecognized_adoption, is_adopted
 
     try:
         if is_adopted(path):
             return "adopted"
+        if has_unrecognized_adoption(path):
+            return "needs adopt"
         if has_legacy_adoption(path):
             return "needs migrate"
         if (path / ".metaensemble" / "state").is_dir():
@@ -4071,6 +4074,8 @@ def render_projects(projects: list[DiscoveredProject]) -> str:
         runs = str(p.run_count) if p.has_ledger_db else "—"
         lines.append(f"| {p.status} | {runs} | {last} | `{p.path}` |")
     notes = {
+        "needs adopt": "`needs adopt`: carries an adoption record that was not made on this machine. "
+                       "The hooks do not act there until you run `metaensemble adopt` in it.",
         "needs migrate": "`needs migrate`: adopted by an earlier version. Nothing is recorded there "
                          "until you run `metaensemble migrate` in it.",
         "stray state": "`stray state`: a state folder in a place that never adopted the framework. "

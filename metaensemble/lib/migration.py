@@ -32,6 +32,7 @@ from metaensemble.lib.project import (
     LEGACY_ADOPTION_FILENAME,
     adoption_path,
     has_legacy_adoption,
+    has_unrecognized_adoption,
     is_adopted,
     read_adoption,
     refuses_adoption,
@@ -805,6 +806,7 @@ class StrayState:
     has_ledger: bool
     runs: int | None    # None when there is no Ledger or it cannot be read
     files: int
+    unrecognized: bool = False  # carries an adoption record this machine did not make
 
     @property
     def empty(self) -> bool:
@@ -827,6 +829,7 @@ def _stray_at(folder: Path, where: str) -> StrayState:
         has_ledger=facts.exists,
         runs=facts.runs if facts.readable else None,
         files=_count_files(state),
+        unrecognized=has_unrecognized_adoption(folder),
     )
 
 
@@ -1006,6 +1009,7 @@ class Findings:
     refusal: str | None
     adopted: bool
     legacy: bool
+    unrecognized: bool
     has_state: bool
     ledger: LedgerFacts
     pending: int
@@ -1034,9 +1038,12 @@ class Findings:
     @property
     def action(self) -> str:
         """What `migrate` would do here: one of
-        `refuse`, `not-a-project`, `stray`, `resume`, `nothing`, `migrate`."""
+        `refuse`, `unrecognized`, `not-a-project`, `stray`, `resume`, `nothing`,
+        `migrate`."""
         if self.refusal:
             return "refuse"
+        if self.unrecognized:
+            return "unrecognized"
         if self.interrupted:
             return "resume"
         if self.adopted:
@@ -1081,6 +1088,7 @@ def inspect_project(project_root: Path, *, home: Path | None = None) -> Findings
         refusal=refusal,
         adopted=is_adopted(project_root),
         legacy=has_legacy_adoption(project_root),
+        unrecognized=has_unrecognized_adoption(project_root),
         has_state=state_dir.is_dir(),
         ledger=read_ledger_facts(state_dir / LEDGER_FILENAME),
         pending=pending,
@@ -1217,6 +1225,11 @@ def migrate_project(
 
     if action == "refuse":
         raise MigrationError(f"{findings.refusal}")
+    if action == "unrecognized":
+        raise MigrationError(
+            f"{project_root} carries an adoption record that was not made on this machine. It is left "
+            "as it is. Run `metaensemble adopt` there if you trust the folder."
+        )
     if action == "not-a-project":
         raise MigrationError(
             f"{project_root} has not adopted MetaEnsemble, so there is nothing to migrate. "
@@ -1478,7 +1491,9 @@ def render_findings(findings: Findings) -> str:
     """The report `migrate` prints before it changes anything."""
     lines = [f"Project: {findings.project}"]
     record = read_adoption(findings.project)
-    if record is not None:
+    if record is not None and findings.unrecognized:
+        lines.append("  Adoption record: present, and not made on this machine. The hooks do not act here.")
+    elif record is not None:
         lines.append(f"  Adoption record: present (adopted {record.adopted_at[:10]}, version {record.framework_version})")
     elif findings.legacy:
         lines.append(f"  Adoption record: none. Adopted by an earlier release (`{LEGACY_ADOPTION_FILENAME}` is present).")
@@ -1528,6 +1543,8 @@ def render_findings(findings: Findings) -> str:
                 held = "holds a Ledger that cannot be read"
             else:
                 held = "holds no Runs"
+            if stray.unrecognized:
+                held += "; carries an adoption record this machine did not make"
             lines.append(f"    - {stray.path}  ({stray.where}; {held})")
         lines.append("    These are reported only. Nothing in them is changed or removed.")
     if nearby.legacy_projects:
@@ -1544,6 +1561,11 @@ def render_plan(findings: Findings) -> str:
     action = findings.action
     if action == "refuse":
         return f"Nothing to do: {findings.refusal}."
+    if action == "unrecognized":
+        return (
+            "Nothing to do: this folder carries an adoption record that was not made on this machine, "
+            "so it is not acted on. Run `metaensemble adopt` here if you trust the folder."
+        )
     if action == "not-a-project":
         return "Nothing to do: this folder has not adopted MetaEnsemble. Run `metaensemble adopt` to adopt it."
     if action == "stray":

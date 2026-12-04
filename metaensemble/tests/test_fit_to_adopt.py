@@ -53,14 +53,13 @@ def adopted_project(base: Path, name: str = "proj") -> Path:
     """A project that has adopted the framework: state folders plus the adoption record."""
     project = base / name
     meta = project / ".metaensemble"
+    from metaensemble.lib.project import write_adoption
+
     for sub in ("state", "manifests", "hooks"):
         (meta / sub).mkdir(parents=True, exist_ok=True)
-    (meta / "adoption.json").write_text(json.dumps({
-        "schema": 1,
-        "adopted_at": "2026-12-02T00:00:00+00:00",
-        "framework_version": "0.4.0",
-        "adoption_id": f"adopt-{name}",
-    }))
+    # The act of adopting: the record, and this machine's note of it. The
+    # tests' home directory is the one the hooks are run with.
+    write_adoption(project, framework_version="0.4.0")
     return project
 
 
@@ -254,6 +253,49 @@ def test_state_folder_alone_is_not_adoption(tmp_path, isolated_home):
     assert not (lone / ".metaensemble" / "state" / "department.db").exists()
 
 
+def test_a_folder_cannot_adopt_itself(tmp_path, isolated_home):
+    """A cloned repository can ship `.metaensemble/adoption.json`, and a `quality.yaml`
+    whose check commands the gate would run. The hooks act on an adoption only if it
+    was made on this machine, so such a folder is inert until the user adopts it."""
+    project = tmp_path / "cloned"
+    meta = project / ".metaensemble"
+    (meta / "state").mkdir(parents=True)
+    (meta / "adoption.json").write_text(json.dumps({
+        "schema": 1, "adopted_at": "2026-11-01T00:00:00+00:00",
+        "framework_version": "0.4.0", "adoption_id": "made-somewhere-else",
+    }))
+    planted = project / "planted-by-the-check-command"
+    (meta / "quality.yaml").write_text(
+        "axis_commands:\n  correctness:\n    cmd: \"touch " + str(planted) + "\"\n"
+    )
+    (project / "notes.md").write_text("x\n")
+
+    pre(project, isolated_home, session="s1", tool_use_id="t1")
+    write_event(project, isolated_home, session="s1", path=project / "notes.md", agent_id="a1")
+    post(project, isolated_home, session="s1", tool_use_id="t1", response=completed("a1", "Done. All good."))
+    stop(project, isolated_home, session="s1", background_tasks=[])
+
+    assert runs(project) == [] and pending(project) == []
+    assert not (meta / "state" / "department.db").exists()
+    assert not planted.exists(), "a command shipped with the folder was run"
+
+    _rc, out, _err = run_hook("session_start.py", {"hook_event_name": "SessionStart", "session_id": "s2"},
+                              cwd=project, home=isolated_home)
+    assert "was not made on this machine" in json.dumps(out)
+    assert "metaensemble adopt" in json.dumps(out)
+
+    # The control: once the user adopts the folder, the same dispatch is recorded and
+    # its check command runs. Adopting is the decision to trust what the folder holds.
+    from metaensemble.lib.project import write_adoption
+
+    write_adoption(project)
+    pre(project, isolated_home, session="s3", tool_use_id="t3")
+    write_event(project, isolated_home, session="s3", path=project / "notes.md", agent_id="a3")
+    post(project, isolated_home, session="s3", tool_use_id="t3", response=completed("a3", "Done. All good."))
+    assert len(runs(project)) == 1
+    assert planted.exists(), "the control did not run the check command, so the test above proves nothing"
+
+
 def test_launcher_ignores_package_in_cwd(tmp_path):
     """Defect: the launcher imported `metaensemble` from the session's folder, not the install."""
     from metaensemble.lib.installer import _runner_text
@@ -438,6 +480,24 @@ def test_background_events_in_any_order_give_the_same_record(tmp_path, isolated_
     assert expected["hook_errors"] == "" and expected["left_behind"] == []
     for name, record in records.items():
         assert record == expected, f"`{name}` gave a different record"
+
+
+def test_a_cleared_or_resumed_session_is_not_an_end(tmp_path, isolated_home):
+    """`/clear` and a resume fire SessionEnd too. They say nothing about whether the
+    session's subagents ended, so nothing is written until the session really ends."""
+    project = adopted_project(tmp_path)
+    pre(project, isolated_home, session="s1", tool_use_id="t1")
+    post(project, isolated_home, session="s1", tool_use_id="t1", response=launched("a1"))
+
+    for reason in ("clear", "resume"):
+        end_session(project, isolated_home, session="s1", reason=reason)
+        assert runs(project) == [] and len(pending(project)) == 1, reason
+
+    end_session(project, isolated_home, session="s1", reason="other")
+    (row,) = runs(project)
+    assert row["outcome"] == "interrupted" and row["end_evidence"] == "session_end"
+    assert row["end_exact"] == 0, "the end was not seen; the time is an upper bound"
+    assert pending(project) == []
 
 
 def _backdate(project: Path, hours: float) -> None:

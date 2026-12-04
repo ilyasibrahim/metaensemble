@@ -851,8 +851,14 @@ def cmd_adopt(args: argparse.Namespace) -> int:
     print(f"Adopting project: {project}")
     print(f"User-level layout (inherited): {layout.value}")
 
-    from metaensemble.lib.project import has_legacy_adoption
+    from metaensemble.lib.project import has_legacy_adoption, has_unrecognized_adoption
 
+    if has_unrecognized_adoption(project):
+        # A record that came with the folder. Adopting here is what makes this
+        # machine recognize it.
+        print("This folder carries an adoption record that was not made on this machine. "
+              + ("`adopt` would make this machine recognize it."
+                 if args.dry_run else "Adopting it here makes this machine recognize it."))
     if has_legacy_adoption(project):
         # Adopted by an earlier release: its Ledger is snapshotted and brought
         # up to date by the migration, never as a side effect of adopting.

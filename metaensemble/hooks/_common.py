@@ -77,17 +77,14 @@ def state_dir() -> Path:
 
 def _no_project_message() -> str:
     """Why there is no project here, and the command that would change that."""
-    from metaensemble.lib.project import find_legacy_root
+    from metaensemble.lib.project import inactive_project_message, why_not_a_project
 
     try:
-        legacy = find_legacy_root(Path.cwd()) or find_legacy_root(os.environ.get("CLAUDE_PROJECT_DIR"))
+        found = why_not_a_project(Path.cwd())
     except OSError:
-        legacy = None
-    if legacy is not None:
-        return (
-            f"`{legacy}` was adopted by an earlier version of MetaEnsemble and has not been "
-            "migrated (run `metaensemble migrate` in that folder)"
-        )
+        found = None
+    if found is not None:
+        return inactive_project_message(*found)
     return (
         "not inside a project that has adopted MetaEnsemble "
         "(run `metaensemble adopt` in the project root)"

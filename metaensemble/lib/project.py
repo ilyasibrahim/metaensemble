@@ -1,9 +1,16 @@
 """Which project a hook or command belongs to.
 
 A project has adopted MetaEnsemble when `<project>/.metaensemble/adoption.json`
-exists and is valid. Nothing else counts: not a `state/` folder, not the
-inspection's `install-decisions.yaml`. Only `metaensemble adopt` and
-`metaensemble migrate` write the record, and `metaensemble unadopt` removes it.
+exists, is valid, and was written on this machine. Nothing else counts: not a
+`state/` folder, not the inspection's `install-decisions.yaml`. Only
+`metaensemble adopt` and `metaensemble migrate` write the record, and
+`metaensemble unadopt` removes it.
+
+"Written on this machine" is checked against a list the user keeps under
+`~/.metaensemble/`. A record that arrives some other way, inside a cloned
+repository or a copied folder, is not acted on until the user adopts the
+folder themselves. Adoption is a decision to trust a project's `.metaensemble/`
+(its check commands are run), so it is not one a folder can make for itself.
 
 `resolve_project` is the single rule every hook and command uses to find the
 adopted project. With no adopted project, callers write no project state.
@@ -28,6 +35,10 @@ from typing import Any, Mapping
 ADOPTION_FILENAME = "adoption.json"
 ADOPTION_SCHEMA = 1
 SUPPORTED_ADOPTION_SCHEMAS = frozenset({1})
+
+# The user's own list of the adoptions made on this machine.
+REGISTRY_FILENAME = "adopted-projects.json"
+REGISTRY_SCHEMA = 1
 
 STATE_DIR_ENV = "METAENSEMBLE_STATE_DIR"
 SESSION_PROJECT_ENV = "CLAUDE_PROJECT_DIR"
@@ -93,8 +104,68 @@ def read_adoption(root: Path) -> AdoptionRecord | None:
     )
 
 
+def registry_path(home: Path | None = None) -> Path:
+    return (home or Path.home()) / ".metaensemble" / REGISTRY_FILENAME
+
+
+def _read_registry(home: Path | None = None) -> dict[str, dict[str, Any]]:
+    try:
+        data = json.loads(registry_path(home).read_text())
+    except (OSError, ValueError, RuntimeError):
+        return {}
+    entries = data.get("adoptions") if isinstance(data, dict) else None
+    if not isinstance(entries, dict):
+        return {}
+    return {str(key): value for key, value in entries.items() if isinstance(value, dict)}
+
+
+def _write_registry(entries: Mapping[str, Mapping[str, Any]], home: Path | None = None) -> None:
+    path = registry_path(home)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps({"schema": REGISTRY_SCHEMA, "adoptions": dict(entries)}, indent=2) + "\n")
+    tmp.replace(path)
+
+
+def register_adoption(record: AdoptionRecord, root: Path, home: Path | None = None) -> None:
+    """Note, on this machine, that the user adopted this project."""
+    if not record.adoption_id:
+        return
+    entries = _read_registry(home)
+    entries[record.adoption_id] = {
+        "root": str(Path(root).resolve(strict=False)),
+        "registered_at": datetime.now(timezone.utc).isoformat(),
+    }
+    _write_registry(entries, home)
+
+
+def unregister_adoption(adoption_id: str, home: Path | None = None) -> None:
+    entries = _read_registry(home)
+    if entries.pop(adoption_id, None) is not None:
+        _write_registry(entries, home)
+
+
+def is_registered(record: AdoptionRecord | None, home: Path | None = None) -> bool:
+    """True when this adoption was made on this machine."""
+    if record is None or not record.adoption_id:
+        return False
+    return record.adoption_id in _read_registry(home)
+
+
 def is_adopted(root: Path) -> bool:
-    return read_adoption(root) is not None
+    """True when the folder has an adoption record made on this machine."""
+    record = read_adoption(root)
+    return record is not None and is_registered(record)
+
+
+def has_unrecognized_adoption(root: Path) -> bool:
+    """True when the folder carries an adoption record this machine did not make.
+
+    A cloned repository, or a folder copied from another machine. The hooks do
+    not act on it until the user runs `metaensemble adopt` there.
+    """
+    record = read_adoption(root)
+    return record is not None and not is_registered(record)
 
 
 def refuses_adoption(root: Path) -> str | None:
@@ -114,12 +185,17 @@ def refuses_adoption(root: Path) -> str | None:
 
 
 def write_adoption(root: Path, *, framework_version: str | None = None) -> AdoptionRecord:
-    """Write the adoption record. Keeps an existing valid record unchanged."""
+    """Write the adoption record and note the adoption on this machine.
+
+    Keeps an existing valid record unchanged. This is the act of adopting: a
+    record that came with the folder is recognized from here on.
+    """
     reason = refuses_adoption(root)
     if reason:
         raise ValueError(reason)
     existing = read_adoption(root)
-    if existing is not None:
+    if existing is not None and existing.adoption_id:
+        register_adoption(existing, root)
         return existing
     if framework_version is None:
         from metaensemble import __version__ as framework_version  # local: avoids an import cycle
@@ -134,15 +210,19 @@ def write_adoption(root: Path, *, framework_version: str | None = None) -> Adopt
     tmp = path.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(asdict(record), indent=2) + "\n")
     tmp.replace(path)
+    register_adoption(record, root)
     return record
 
 
 def remove_adoption(root: Path) -> bool:
+    record = read_adoption(root)
     path = adoption_path(root)
     try:
         path.unlink()
     except FileNotFoundError:
         return False
+    if record is not None and record.adoption_id:
+        unregister_adoption(record.adoption_id)
     return True
 
 
@@ -150,7 +230,7 @@ def has_legacy_adoption(root: Path) -> bool:
     """True for a project adopted before 0.4.0: old adoption files, no record."""
     meta = Path(root) / ".metaensemble"
     return (
-        not is_adopted(root)
+        read_adoption(root) is None
         and (meta / LEGACY_ADOPTION_FILENAME).is_file()
         and (meta / "state").is_dir()
     )
@@ -211,8 +291,7 @@ def find_adopted_root(start: Path | str | None) -> Path | None:
     return None
 
 
-def find_legacy_root(start: Path | str | None) -> Path | None:
-    """The nearest folder at or above `start` adopted by a pre-0.4.0 version."""
+def _nearest(start: Path | str | None, test) -> Path | None:
     if not start:
         return None
     try:
@@ -222,9 +301,20 @@ def find_legacy_root(start: Path | str | None) -> Path | None:
     for candidate in (cur, *cur.parents):
         if refuses_adoption(candidate):
             continue
-        if has_legacy_adoption(candidate):
+        if test(candidate):
             return candidate
     return None
+
+
+def find_legacy_root(start: Path | str | None) -> Path | None:
+    """The nearest folder at or above `start` adopted by a pre-0.4.0 version."""
+    return _nearest(start, has_legacy_adoption)
+
+
+def find_unrecognized_root(start: Path | str | None) -> Path | None:
+    """The nearest folder at or above `start` whose adoption record was not
+    made on this machine."""
+    return _nearest(start, has_unrecognized_adoption)
 
 
 def _named_project(payload: Mapping[str, Any] | None, cwd: Path) -> Path | None:
@@ -295,16 +385,52 @@ def resolve_project(
     return None
 
 
+def why_not_a_project(
+    start: Path | str | None,
+    *,
+    environ: Mapping[str, str] | None = None,
+) -> tuple[str, Path] | None:
+    """Why the hooks do not act for a folder that looks like a project.
+
+    Returns `("unrecognized", root)` for an adoption record this machine did
+    not make, `("legacy", root)` for a project adopted before 0.4.0, or None.
+    """
+    env = os.environ if environ is None else environ
+    for kind, finder in (("unrecognized", find_unrecognized_root), ("legacy", find_legacy_root)):
+        root = finder(start) or finder(env.get(SESSION_PROJECT_ENV))
+        if root is not None:
+            return kind, root
+    return None
+
+
+def inactive_project_message(kind: str, root: Path) -> str:
+    """What to tell the user about such a folder, with the command to run."""
+    if kind == "unrecognized":
+        return (
+            f"`{root}` carries an adoption record that was not made on this machine, so it is "
+            "not acted on (run `metaensemble adopt` in that folder if you trust it)"
+        )
+    return (
+        f"`{root}` was adopted by an earlier version of MetaEnsemble and has not been "
+        "migrated (run `metaensemble migrate` in that folder)"
+    )
+
+
 def legacy_project_notice(
     payload: Mapping[str, Any] | None = None,
     *,
     environ: Mapping[str, str] | None = None,
 ) -> str | None:
-    """One line for a project adopted before 0.4.0, or None."""
-    env = os.environ if environ is None else environ
-    root = find_legacy_root(payload_cwd(payload)) or find_legacy_root(env.get(SESSION_PROJECT_ENV))
-    if root is None:
+    """One line for a folder that looks like a project and is not acted on, or None."""
+    found = why_not_a_project(payload_cwd(payload), environ=environ)
+    if found is None:
         return None
+    kind, root = found
+    if kind == "unrecognized":
+        return (
+            f"MetaEnsemble: `{root}` carries an adoption record that was not made on this machine "
+            "and is not being recorded. Run `metaensemble adopt` in that folder if you trust it."
+        )
     return (
         f"MetaEnsemble: `{root}` was adopted by an earlier version and is not being "
         "recorded. Run `metaensemble migrate` in that folder to continue."

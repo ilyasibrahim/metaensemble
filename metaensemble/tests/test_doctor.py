@@ -889,3 +889,19 @@ def test_every_check_is_registered(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     ids = [r.check_id for r in run_doctor().results]
     assert ids == [f"C{n}" for n in range(1, 18)]
+
+
+def test_c4_names_an_adoption_record_from_elsewhere(tmp_path, monkeypatch):
+    project = tmp_path / "cloned"
+    meta = project / ".metaensemble"
+    _init_project(project)
+    record = json.loads((meta / "adoption.json").read_text())
+    record["adoption_id"] = "made-somewhere-else"
+    (meta / "adoption.json").write_text(json.dumps(record))
+    monkeypatch.chdir(project)
+
+    result = check_project_state()
+
+    assert result.status == "WARN"
+    assert "was not made on this machine" in result.detail
+    assert "metaensemble adopt" in result.remediation and "quality.yaml" in result.remediation
