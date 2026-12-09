@@ -226,6 +226,8 @@ When you close the session, the Coordinator emits a summary:
   - .metaensemble/reports/implementation/auth-synthesis-20260513.md
 ```
 
+If a token figure for one of this window's dispatched Runs is a floor or an estimate, the summary says so on a line of its own, for example `- Tokens of dispatched Runs, this window: at least: 1 Run(s) counted at a floor`. The session-start block carries the same line when the figure it reports is the Ledger's.
+
 That is the full loop. State intent, approve when asked, read Deliverables, close.
 
 ---
@@ -310,7 +312,7 @@ Ad-hoc queries against the Run log. Subcommands:
 
 The other commands cover the common questions; `/ledger` is for when you have something specific in mind. A common reason to use it after install: `/ledger recent --limit 10` as a quick sanity check that MetaEnsemble has actually been logging Runs — if the list is empty, nothing has been dispatched in this project yet and the engagement section above explains why.
 
-Read the Outcome column literally. `ok (verified)` means every enabled check ran and passed. `ok (reported)` means the Executor said it succeeded and no check backed that. `unknown` means nothing showed how the Run ended. `unknown (reported ok)` means the agent said it had finished and nothing confirmed that: read the report before relying on it. Token figures are read from the subagent's own transcript. A plain figure is the whole Run. A figure marked `≥` is a floor: the Run used at least that much, because its transcript did not show the agent's last message. A figure marked `~` is an estimate. A note under the table explains each mark that appears, and a total that includes a floor says so. Below the table, a line says how many dispatches are still pending and so not in the Ledger yet.
+Read the Outcome column literally. `ok (verified)` means every enabled check ran and passed. `ok (reported)` means the Executor said it succeeded and no check backed that. `unknown` means nothing showed how the Run ended. `unknown (reported ok)` means the agent said it had finished and nothing confirmed that: read the report before relying on it. Token figures are read from the subagent's own transcript. A plain figure is the whole Run. A figure marked `≥` is a floor: the Run used at least that much. Its transcript did not show the agent's last message, or the Run's end was never seen, or only its final request was reported. A figure marked `~` is an estimate. A note under the table explains each mark that appears, and a total that includes a floor says so. Below the table, a line says how many dispatches are still pending and so not in the Ledger yet.
 
 ### Tier 3 — commands for diagnosis
 

@@ -353,7 +353,9 @@ def test_a_copied_adoption_record_does_not_adopt_another_folder(tmp_path, isolat
                               cwd=copy, home=isolated_home)
     said = json.dumps(out)
     assert "was made for" in said and "copied or moved" in said
-    assert "metaensemble adopt" in said
+    # The notice has named two folders by now. The one to run `adopt` in is named again.
+    advice = said.split("Run `metaensemble adopt` in", 1)[1]
+    assert "/copy`" in advice and "/original`" not in advice
 
     # The original is as adopted as it was.
     pre(original, isolated_home, session="s3", tool_use_id="t3")
@@ -1260,6 +1262,31 @@ def test_a_run_whose_end_was_not_seen_has_a_floor_for_its_tokens(tmp_path, isola
     assert row["runtime_outcome"] == "ended_unobserved"
     assert (row["tokens_in"], row["tokens_out"]) == (100, 200)
     assert row["tokens_source"] == "transcript_partial"
+
+
+def test_a_summary_that_shows_a_floor_says_so(tmp_path, isolated_home):
+    """The summaries at the end of a turn and at the start of a session show the tokens of the window's
+    dispatched Runs. When one of those figures is a floor, the summary says so. A window of whole-Run
+    figures carries no such line."""
+    line = "- Tokens of dispatched Runs, this window: at least: 1 Run(s) counted at a floor"
+    a_new_session = {"hook_event_name": "SessionStart", "session_id": "s2", "source": "startup"}
+
+    floor = adopted_project(tmp_path, "floor")
+    row = _foreground_with_transcript(floor, isolated_home, tmp_path, None, LAST_REQUEST)
+    assert row["tokens_source"] == "result_last_request"
+    _rc, out, _ = stop(floor, isolated_home, session="s1", background_tasks=[])
+    assert line in json.dumps(out)
+    _rc, out, _ = run_hook("session_start.py", a_new_session, cwd=floor, home=isolated_home)
+    assert line in json.dumps(out)
+
+    whole = adopted_project(tmp_path, "whole")
+    row = _foreground_with_transcript(whole, isolated_home, tmp_path, TWO_REQUESTS, LAST_REQUEST)
+    assert row["tokens_source"] == "transcript"
+    _rc, out, _ = stop(whole, isolated_home, session="s1", background_tasks=[])
+    assert "MetaEnsemble: 600" in json.dumps(out), "the summary does not show the figure this test is about"
+    assert "Tokens of dispatched Runs" not in json.dumps(out)
+    _rc, out, _ = run_hook("session_start.py", a_new_session, cwd=whole, home=isolated_home)
+    assert "Tokens of dispatched Runs" not in json.dumps(out)
 
 
 @pytest.mark.parametrize("closing", ["confirmed", "session_end", "operator", "horizon"])

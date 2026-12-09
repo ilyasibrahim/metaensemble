@@ -33,7 +33,7 @@ from metaensemble.hooks._common import (  # noqa: E402
     read_input,
 )
 from metaensemble.lib.config import effective_capacity_tokens, load_budget_config  # noqa: E402
-from metaensemble.lib.continuity import pending_line  # noqa: E402
+from metaensemble.lib.continuity import pending_line, token_caveat_line  # noqa: E402
 from metaensemble.lib.ledger import Ledger  # noqa: E402
 from metaensemble.lib.native_state import (  # noqa: E402
     SevenDayLine,
@@ -259,6 +259,7 @@ def _format_digest(
     session_main_lifetime: int = 0,  # session-lifetime main agent tokens
     gate_notes: list[str] | None = None,
     pending: str | None = None,   # dispatches that are not in the Ledger yet
+    token_note: str | None = None,  # the MetaEnsemble figure holds floors or estimates
 ) -> str:
     # `runs` is None outside an adopted project: the plan-usage lines are
     # user-level telemetry and are shown everywhere; the project lines need a
@@ -290,6 +291,8 @@ def _format_digest(
         f"- This session in 5h window: {session_total_window:,} tokens "
         f"(main agent: {session_main_tokens:,}, MetaEnsemble: {session_me_tokens:,})"
     )
+    if token_note:
+        lines.append(f"- {token_note}")
     # Lifetime line only when the session crossed a window boundary —
     # i.e. the session has more main-agent tokens overall than fit in
     # the current bucket.
@@ -419,6 +422,7 @@ def _run() -> int:
             session_main_lifetime=session_main_lifetime,
             gate_notes=gate_notes,
             pending=pending_line(ctx.state_dir),
+            token_note=token_caveat_line(ledger_burn.floor_runs, ledger_burn.estimated_runs),
         )
         emit({"continue": True, "systemMessage": digest})
         ledger.close()

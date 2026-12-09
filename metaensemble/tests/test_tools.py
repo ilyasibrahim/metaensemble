@@ -346,6 +346,8 @@ def test_recent_runs_mark_a_floor_an_estimate_and_a_report_nothing_confirmed(sta
     assert "| unknown |" not in out
     assert "nothing confirmed that its work ended there" in out
     assert "`≥`: at least this much" in out
+    # A floor has three causes, and the note names all of them.
+    assert "did not show its last message, the Run's end was not seen, or only its final request" in out
     assert "`~`: estimated from the length of the text" in out
 
 
@@ -367,7 +369,7 @@ def test_a_total_that_holds_floors_says_so_wherever_it_is_shown(state_root):
 
     window = _invoke_module("metaensemble.tools.ledger", state_root, "window", current_window_id())[1]
     assert "- Total: 1,200" in window
-    assert f"- These figures are {caveat}" in window
+    assert f"- Token figures: {caveat}" in window
 
     limits = _invoke_module("metaensemble.tools.limits", state_root)[1]
     assert f"| dispatched Runs only; {caveat} |" in limits
@@ -393,7 +395,7 @@ def test_a_total_of_whole_run_figures_carries_no_caveat(state_root):
 
     alias, _ = _seed(state_root, runs=2)
     window = _invoke_module("metaensemble.tools.ledger", state_root, "window", current_window_id())[1]
-    assert "These figures are" not in window
+    assert "Token figures:" not in window
     for module in ("limits", "standup", "stats", "perf"):
         out = _invoke_module(f"metaensemble.tools.{module}", state_root)[1]
         assert "at least" not in out and "estimated" not in out, module

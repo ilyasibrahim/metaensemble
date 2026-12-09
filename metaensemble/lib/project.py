@@ -501,12 +501,21 @@ def unrecognized_adoption_reason(root: Path) -> str:
     return "carries an adoption record that was not made on this machine"
 
 
+def _where_to_adopt(root: Path) -> str:
+    """How a notice names the folder to run `adopt` in.
+
+    When the record was made for another folder the notice has named two, and
+    "that folder" could be read as either one. The folder is then named again.
+    """
+    return f"`{root}`" if adoption_made_for(root) is not None else "that folder"
+
+
 def inactive_project_message(kind: str, root: Path) -> str:
     """What to tell the user about such a folder, with the command to run."""
     if kind == "unrecognized":
         return (
             f"`{root}` {unrecognized_adoption_reason(root)}, so it is "
-            "not acted on (run `metaensemble adopt` in that folder if you trust it)"
+            f"not acted on (run `metaensemble adopt` in {_where_to_adopt(root)} if you trust it)"
         )
     return (
         f"`{root}` was adopted by an earlier version of MetaEnsemble and has not been "
@@ -527,7 +536,7 @@ def legacy_project_notice(
     if kind == "unrecognized":
         return (
             f"MetaEnsemble: `{root}` {unrecognized_adoption_reason(root)} "
-            "and is not being recorded. Run `metaensemble adopt` in that folder if you trust it."
+            f"and is not being recorded. Run `metaensemble adopt` in {_where_to_adopt(root)} if you trust it."
         )
     return (
         f"MetaEnsemble: `{root}` was adopted by an earlier version and is not being "

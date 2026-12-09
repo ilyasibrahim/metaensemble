@@ -27,6 +27,7 @@ from metaensemble.hooks._common import (  # noqa: E402
     read_input,
 )
 from metaensemble.lib.config import effective_capacity_tokens, load_budget_config  # noqa: E402
+from metaensemble.lib.continuity import token_caveat_line  # noqa: E402
 from metaensemble.lib.ledger import Ledger  # noqa: E402
 from metaensemble.lib.native_state import (  # noqa: E402
     SevenDayLine,
@@ -115,6 +116,7 @@ def _format_summary(
     notice: str | None = None,
     unresolved_count: int = 0,
     oldest_unresolved: timedelta | None = None,
+    token_note: str | None = None,  # the reported figure holds floors or estimates
 ) -> str:
     """Render the session-start block.
 
@@ -144,6 +146,8 @@ def _format_summary(
         lines.append(f"- Active Executors (last 7 days): {active_executors}")
     if report.note:
         lines.append(f"- Note: {report.note}")
+    if token_note:
+        lines.append(f"- {token_note}")
     if notice:
         lines.append(f"- {notice}")
     if reconciled_count:
@@ -235,6 +239,12 @@ def run() -> int:
         native = load_native_rate_limits()
         report = resolve_window_report(used, capacity, native)
         seven_line = resolve_seven_day(native)
+        # The figure reported is the Ledger's when that is the larger one,
+        # and the Ledger's figure can hold floors and estimates.
+        token_note = (
+            token_caveat_line(ledger_burn.floor_runs, ledger_burn.estimated_runs)
+            if ledger_used and ledger_used >= runtime_used else None
+        )
 
         # Window-scoped: only count tokens already burned in the current
         # 5h bucket. A truly-fresh session reads zero; a resumed session
@@ -264,6 +274,7 @@ def run() -> int:
             session_me_tokens=0,  # Fresh session: no MetaEnsemble runs yet.
             unresolved_count=len(unresolved),
             oldest_unresolved=oldest,
+            token_note=token_note,
         )
         emit({"continue": True, "systemMessage": summary})
         ledger.close()

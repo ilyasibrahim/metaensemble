@@ -113,7 +113,7 @@ def _cmd_window(ledger: Ledger, args) -> str:
     ]
     caveat = token_caveat(summary.floor_runs, summary.estimated_runs)
     if caveat:
-        lines.append(f"- These figures are {caveat}")
+        lines.append(f"- Token figures: {caveat}")
     return "\n".join(lines)
 
 

@@ -59,7 +59,7 @@ FLOOR_MARK = "≥"
 ESTIMATE_MARK = "~"
 FLOOR_LEGEND = (
     f"`{FLOOR_MARK}`: at least this much. The agent's own record did not show its last message, "
-    "or only its final request was reported."
+    "the Run's end was not seen, or only its final request was reported."
 )
 ESTIMATE_LEGEND = f"`{ESTIMATE_MARK}`: estimated from the length of the text. No usage was reported."
 
@@ -82,6 +82,12 @@ def token_caveat(floor_runs: int, estimated_runs: int) -> str | None:
     if estimated_runs:
         parts.append(f"{estimated_runs} Run(s) estimated")
     return "; ".join(parts) if parts else None
+
+
+def token_caveat_line(floor_runs: int, estimated_runs: int) -> str | None:
+    """The same as a line of its own, for a summary that shows the window's dispatched-Run tokens."""
+    caveat = token_caveat(floor_runs, estimated_runs)
+    return f"Tokens of dispatched Runs, this window: {caveat}" if caveat else None
 
 
 def token_caveat_for(runs: list[Run]) -> str | None:
