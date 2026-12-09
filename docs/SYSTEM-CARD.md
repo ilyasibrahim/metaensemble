@@ -231,8 +231,9 @@ which evidence (`end_evidence`). Four limits follow.
   request is all that is known. A Run whose end was not seen always has
   a floor. In the one foreground dispatch where this was looked at (on
   2.1.336), the transcript already held the last message when the
-  result arrived, so floors should be the exception. On a runtime that
-  writes the transcript later, more Runs will carry one.
+  result arrived. One observation does not show how often that holds.
+  On a runtime that writes the transcript later, more Runs will carry
+  a floor.
 - **Not everything the design allows for was observed.** The event
   order, the fields, and the transcript layout were observed on Claude
   Code 2.1.334 in non-interactive (print) mode. A stop that another hook

@@ -17,6 +17,6 @@ Subcommands:
 - `window <window_id>` — aggregate burn for one 5-hour window bucket
 - `export [-o FILE]` — every Run as JSON lines, for reading elsewhere. Not a backup; `metaensemble backup` is.
 
-An outcome shown as `ok (reported)` is what the Executor said. `ok (verified)` passed every enabled check. Relay the difference as printed.
+An outcome shown as `ok (reported)` is what the Executor said. `ok (verified)` passed every enabled check. `unknown (reported ok)` is a claim that nothing confirmed. A token figure marked `≥` is a floor, and one marked `~` is an estimate. Relay the labels, the marks and the notes under the table as printed.
 
 Per `PERFORMANCE.md` §3 R1, every subcommand maps to a named query in `metaensemble/lib/ledger.py`. Ad-hoc SQL is forbidden; if the Principal asks a question that no subcommand answers, propose a new named query in `lib/ledger.py` rather than reaching for raw SQL.

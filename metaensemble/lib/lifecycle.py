@@ -8,15 +8,16 @@ Three things are kept apart in every row:
 
 - what the agent **reported** about its own work (`reported_outcome`, and the
   report itself, saved as the Run's output);
-- what the **runtime** established (`runtime_outcome`): a result was
-  delivered, the runtime reported an error, or the Run is no longer running
-  and nothing says how it ended;
+- what the **runtime** established (`runtime_outcome`): the Run completed
+  (its result was delivered, or its stop was confirmed), the runtime reported
+  an error, the Run is over and nothing says how it ended, or nothing shows
+  that it ended;
 - what an independent check **verified** (`verified_state`, from the gate).
 
 `outcome` is the headline and never says more than the evidence: `ok` needs a
-delivered result whose report claims success. A Run whose end nobody saw is
-`unknown`. `interrupted` is kept for a Run that never tried to stop and whose
-session was seen to end.
+Run that completed and whose report claims success. A Run whose end nobody saw
+is `unknown`. `interrupted` is kept for a Run that never tried to stop and
+whose session was seen to end.
 
 When each hook writes:
 
@@ -483,8 +484,9 @@ def write_run(pending: PendingRun, *, state_dir: Path, project_root: Path,
         # not the Run: for a Run of three requests it equals the third. The
         # whole-Run total is the agent's own transcript, counted once per
         # message, when that transcript shows the agent's last message and the
-        # Run was seen to end. Every other figure is a floor, and the row says
-        # which (`whole_run_tokens`).
+        # Run was seen to end. Any other figure from a transcript or a result
+        # is a floor, and with neither it is an estimate. The row says which
+        # (`whole_run_tokens`).
         last_request = _usage_tokens(evidence.result)
         if harvest is not None and own and harvest.message_count:
             used, tokens_source = whole_run_tokens(

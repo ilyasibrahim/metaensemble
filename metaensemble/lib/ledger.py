@@ -90,7 +90,7 @@ def ended_ts_is(end_evidence: str | None) -> str | None:
 
 
 # Where a Run's token figures came from (`runs.tokens_source`), and so whether
-# they are the whole Run or a floor under it.
+# they are the whole Run, a floor under it, or an estimate.
 TOKENS_TRANSCRIPT = "transcript"                  # the agent's own transcript, which shows its last message: the whole Run
 TOKENS_TRANSCRIPT_PARTIAL = "transcript_partial"  # the agent's own transcript, not shown to be complete: at least this much
 TOKENS_LAST_REQUEST = "result_last_request"       # the final request only, from the result: at least this much

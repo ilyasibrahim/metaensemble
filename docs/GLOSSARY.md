@@ -62,7 +62,7 @@ Tasks are not the same as Runs. One Task may have several Runs (retries, fan-out
 
 One execution attempt by one Executor for one Task. Records: the Executor, the Role version, the model, tokens in and out, the tools used, the files touched, the window bucket, start and end timestamps, the outcome, the gate's findings, and a pointer to what the Run produced.
 
-A Run is written once, when there is evidence of how it ended (see *Evidence of an end*). Three things are kept apart on the row: what the agent reported (`reported_outcome`), what the runtime established (`runtime_outcome`), and what a check verified (`verified_state`). The headline `outcome` is `ok`, `partial` or `failed` when a report was delivered, `interrupted` when the session was seen to end with the Run still running, `budget_exceeded` or `recording_failed` when that cause is on record, and `unknown` when the Run ended and nothing showed how. An `ok` that no check backed is displayed as `ok (reported)`. A failed Run carries a failure reason (`cost_gate_block`, `manifest_invalid`, `timeout`, `exception`, `other`, or a sentence saying what was and was not observed).
+A Run is written once, when there is evidence of how it ended (see *Evidence of an end*). Three things are kept apart on the row: what the agent reported (`reported_outcome`), what the runtime established (`runtime_outcome`), and what a check verified (`verified_state`). The headline `outcome` is `ok` or `partial` only for a Run that completed (its result was delivered, or its stop was confirmed) and whose report says as much. It is `failed` when the runtime reported a failure or a completed Run's report says so, `interrupted` when the session was seen to end and the Run had never tried to stop, `budget_exceeded` or `recording_failed` when that cause is on record, and `unknown` when nothing showed how the Run ended, or that it has. An `ok` that no check backed is displayed as `ok (reported)`. A failed Run carries a failure reason (`cost_gate_block`, `manifest_invalid`, `timeout`, `exception`, `other`, or a sentence saying what was and was not observed).
 
 The Ledger is the table of Runs. Every Run is append-only; corrections happen by writing a new Run that supersedes the prior one.
 
@@ -345,12 +345,12 @@ Written by the PreToolUse hook with the executor, task, role, model tier, starte
 ### `unknown` (outcome)
 **Shape:** Value of the `runs.outcome` column.
 
-The Run ended and nothing showed how: the runtime stopped listing it with no stop seen, a dispatch never returned a result, or it passed the horizon. It is a statement about the record, not about the work. It replaces the earlier practice of recording such Runs as `interrupted`.
+Nothing showed how the Run ended: the runtime stopped listing it and no stop of it was confirmed, a dispatch never returned a result, or its session ended after a stop that nothing confirmed. For a record closed at the horizon or by `metaensemble reconcile`, nothing showed that the Run ended at all. When the agent had reported before that, the report is kept and the outcome is shown with the claim beside it, as `unknown (reported ok)`. It is a statement about the record, not about the work. It replaces the earlier practice of recording such Runs as `interrupted`.
 
 ### `interrupted` (outcome)
 **Shape:** Value of the `runs.outcome` column.
 
-The session was seen to end while the Run was still running. Rows written by versions before 0.4.0 used this value more widely, for any Run whose result was not recorded; some of those Runs went on to finish.
+The session was seen to end, and the Run had never tried to stop. Rows written by versions before 0.4.0 used this value more widely, for any Run whose result was not recorded; some of those Runs went on to finish.
 
 ### `budget_exceeded` (outcome)
 **Shape:** Value of the `runs.outcome` column.

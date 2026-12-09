@@ -19,8 +19,8 @@
 --                         ended by, or only when the record was closed
 --      end_exact          1 when ended_ts is the observed end, 0 when it is not
 --      tokens_source      transcript (the whole Run) | transcript_partial |
---                         result_last_request | estimate (each of these three
---                         is a floor, not a total)
+--                         result_last_request (each of these two is a floor,
+--                         not a total) | estimate (nothing was reported)
 --      writer_version     framework version that wrote the row
 --      runtime_version    runtime version that produced the Run
 --      agent_id           the runtime's id for the subagent

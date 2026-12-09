@@ -247,7 +247,7 @@ CREATE TABLE runs (
                                         -- what ended_ts stands for (§8.1)
   end_exact              INTEGER,       -- 1: ended_ts is the observed end; 0: it is not (§8.1)
   tokens_source          TEXT,          -- transcript (the whole Run) | transcript_partial
-                                        --   | result_last_request | estimate (floors; §8.1)
+                                        --   | result_last_request (both floors) | estimate (§8.1)
   writer_version         TEXT,          -- framework version that wrote the row
   runtime_version        TEXT,          -- runtime version that produced the Run
   agent_id               TEXT,          -- the runtime's id for the subagent
