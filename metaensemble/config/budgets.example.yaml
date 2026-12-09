@@ -70,3 +70,11 @@ novelty:
 # of the runtime's reporting).
 capacity_calibration:
   auto_calibrate_capacity: true
+
+# How long the record of a pending Run is kept open while evidence of how
+# it ended may still arrive. This is a retention setting. Reaching it does
+# not show that the Run ended: the record is then closed as `unknown`, the
+# next time a session starts in the project. Nothing runs on a timer.
+# Default: 7.
+# lifecycle:
+#   unresolved_horizon_days: 7

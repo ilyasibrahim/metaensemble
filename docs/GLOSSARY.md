@@ -204,9 +204,11 @@ Project-specific Roles, Manifests, skills, starter packs. Wins on conflicts with
 
 What makes a folder a project. `metaensemble adopt` (or `init`) writes it, `metaensemble migrate` writes it for a project adopted with an earlier version, and `metaensemble unadopt` removes it. Nothing else counts: a `state/` folder alone is not adoption. The home directory and the filesystem root can never be adopted.
 
-A record counts only if it was made on this machine. Each adoption is also noted in the user's own list at `~/.metaensemble/adopted-projects.json`, and a record that is not on the list is not acted on. So a cloned repository that ships its own `adoption.json`, or a project folder copied from another machine, is inert until the user runs `metaensemble adopt` there. Adoption is a decision to trust the folder's `.metaensemble/`, and a folder cannot make that decision for itself.
+A record counts only if it was made on this machine, for this folder. Each adoption is also noted in the user's own list at `~/.metaensemble/adopted-projects.json`, together with the folder it was made in. A record that is not on the list is not acted on, and neither is a record found in any folder but the one the list names. So a cloned repository that ships its own `adoption.json`, a project folder copied from another machine, a copy of an adopted project, and an adopted project that was moved or renamed are all inert until the user runs `metaensemble adopt` there. Adoption is a decision to trust the folder's `.metaensemble/`. A folder cannot make that decision for itself, and it does not travel with a copied file.
 
-Every hook and command finds its project by one rule, in this order: a project named in the dispatch prompt (`[project: /path]`), if it is adopted; a state directory named in `METAENSEMBLE_STATE_DIR`; the nearest adopted folder at or above the working directory (for a git worktree, the main checkout); the nearest adopted folder at or above the folder the session started in. With none of these, no project state is created or changed. A session in a subfolder of a project therefore records into the project, and a session in a folder nobody adopted records nothing.
+Running `adopt` in such a folder adopts that folder. A moved project keeps its record and the list is updated with where it is. A copy of a project that is still adopted where it was gets a record of its own, and the original keeps its adoption.
+
+Every hook and command finds its project by one rule, in this order: a project named in the dispatch prompt (`[project: /path]`), if it is adopted; a state directory named in `METAENSEMBLE_STATE_DIR`; the nearest adopted folder at or above the working directory (for a linked git worktree, the main checkout, when the project's own git data names the worktree); the nearest adopted folder at or above the folder the session started in. With none of these, no project state is created or changed. A session in a subfolder of a project therefore records into the project, and a session in a folder nobody adopted records nothing.
 
 ### `metaensemble migrate`
 **Shape:** CLI command. `metaensemble migrate [project] [--dry-run | --rollback]`.
@@ -309,28 +311,30 @@ What an Executor carries from one dispatch to the next. Its identity is a Ledger
 These terms cover how a Run comes to be recorded, and the per-Run provenance that is recorded with it. Schema source of truth: `metaensemble/state/migrations/` (`002` extends the outcome constraint, `003` adds provenance columns, `004` documents the columns that keep reported, runtime and verified apart).
 
 ### Evidence of an end
-**Shape:** `end_evidence` and `end_exact` columns on `runs`.
+**Shape:** `end_evidence`, `runtime_outcome` and `end_exact` columns on `runs`.
 
-A Run is written to the Ledger when one of these is observed, and the row says which:
+A Run is written to the Ledger when one of these happens, and the row says which. The first three are observations of the Run ending. The next three show that it is over, without showing how it ended. The last two are not observations of the Run at all.
 
 - `tool_result` — the dispatch's own result arrived (a dispatch the session waited on).
 - `tool_failure` — the runtime reported that the dispatch failed.
-- `subagent_stop` — a background agent was seen to stop, and at a later turn end of its session the runtime no longer lists it.
-- `not_listed` — the runtime no longer lists a background agent, and no stop was seen, or it was seen running after its last one.
+- `subagent_stop` — a background agent was seen to stop, and at a later turn end of its own session the runtime no longer lists it, having not listed it since that stop.
+- `not_listed` — the runtime no longer lists a background agent, and no stop of it was confirmed: none was seen, or the runtime listed the agent as running after the last one.
 - `turn_ended` — the turn ended and a dispatch the session waited on never returned a result.
 - `session_end` — the session was seen to end.
-- `horizon` — nothing was confirmed for seven days (configurable as `lifecycle.unresolved_horizon_days` in `budgets.yaml`).
-- `operator` — a person closed it with `metaensemble reconcile`.
+- `horizon` — the record was still open when a session started after the retention horizon (seven days by default, configurable as `lifecycle.unresolved_horizon_days` in `budgets.yaml`).
+- `operator` — a person closed the record with `metaensemble reconcile`.
 
-A stop is a stop *attempt*: another hook can block it and the agent then carries on. So a stop is stored on the pending record, and what confirms it is a later turn end of the same session at which the runtime no longer lists the agent. Nothing else confirms a stop: not another session starting, and not a turn end for which the runtime sent no list. When a Run is closed after a stop that was never confirmed (its session ended, the horizon passed, or an operator closed it), the stop supplies the report and not the end time.
+Only two things show that a Run completed: its result was delivered, or its stop was confirmed. `runtime_outcome` is `completed` for those (`failed` when the runtime reported an error), `ended_unobserved` for the three kinds of evidence that show the Run is over, and `unknown` for the two that show nothing about it. The Ledger refuses a row that says more than its evidence.
 
-`end_exact` is 1 when `ended_ts` is the observed end, which only the first three kinds of evidence give, and 0 when it is "ended by": the moment the Run was closed, an upper bound. The same row results whatever order the events are handled in. An event that arrives after the Run is written changes nothing, and a result delivered twice is never given to another dispatch.
+A stop is a stop *attempt*: another hook can block it and the agent then carries on. So a stop is stored on the pending record, and what confirms it is a later turn end of the same session at which the runtime no longer lists the agent. Nothing else confirms a stop: not another session starting, not a turn end for which the runtime sent no list, and not another session seeing the stop event (as can happen after `/clear`). A stop the runtime followed with a listing of the agent as running can no longer be confirmed, however soon the listing came; only a later stop can. When a record is closed after a stop that was never confirmed (its session ended, the horizon passed, or a person closed it), the stop supplies the report and what the agent claimed, and nothing else. The Run is recorded as `unknown`, never as completed, and is shown with its claim beside it: `unknown (reported ok)`.
+
+`end_exact` is 1 when `ended_ts` is the observed end, which only the first three kinds of evidence give, and 0 otherwise. What the time stands for then depends on the evidence. For `not_listed`, `turn_ended` and `session_end` it is "ended by": the runtime showed the Run was over at that moment, so it ended then or earlier. For `horizon` and `operator` it is only when the record was closed. The same row results whatever order the events are handled in. An event that arrives after the Run is written changes nothing, and a result delivered twice is never given to another dispatch.
 
 ### Reconcile (CLI command)
 **Shape:** `metaensemble reconcile [--older-than-minutes N] [--dry-run]`.
 **Analog:** dead-letter requeue, closing an open ticket by hand.
 
-A person tells the framework that the Runs still pending are over. Use it for the ones that will never produce evidence: a runtime crash, a `kill -9`. A Run that was seen to stop is written from that stop, with "ended by" now. The rest are recorded as `unknown`: the operator knows they ended, not how. Without this command the same happens when a Run passes the horizon.
+A person closes the records of the Runs still pending. Use it for the ones that will never produce evidence: a runtime crash, a `kill -9`. A person's word is not evidence of how a Run ended, or that it has, so every record closed this way is `unknown`, and the time written is when the record was closed. A Run that was seen to stop keeps the report of that stop and what it reported. Without this command the same happens at the first session start after a Run passes the horizon.
 
 ### Pending sidecar
 **Shape:** JSON file at `<project>/.metaensemble/state/pending/<run_id>.json`.
@@ -404,7 +408,7 @@ Aggregates the quality-gate findings (same content as `quality_findings_json`) p
 **Shape:** INTEGER columns on `runs`, default 0.
 **Analog:** Anthropic prompt-cache hit / fill counters.
 
-Anthropic prompt-cache read and creation tokens for the Run. Like the token counts, they are totals for the whole Run, read from the agent's own transcript and counted once per message. The usage a dispatch result carries covers its final request only, so it is not used as a total. `tokens_source` says what the figures are: `transcript`; `transcript_plus_last_request` when the transcript did not yet hold the final request and it was added; `result_last_request` when there was no transcript and the final request is all that is known; `estimate` when there was nothing. Surfaced by `metaensemble perf` so Principals can see whether MetaEnsemble's orchestration overhead is being amortized by prompt caching.
+Anthropic prompt-cache read and creation tokens for the Run. Like the token counts, they are read from the agent's own transcript and counted once per message. The usage a dispatch result carries covers its final request only, so it is not used as a total. `tokens_source` says what the figures are. `transcript` is the whole Run: the Run was seen to end and the transcript shows the agent's last message, so it holds every request. The others are floors, meaning the Run used at least this much: `transcript_partial` when the transcript did not show the agent's last message, or the Run's end was never seen; `result_last_request` when there was no transcript of the agent's own and the final request is all that is known. `estimate` is a guess from the length of the text, when nothing was reported. The commands mark a floor with `≥` and an estimate with `~`, and a total that holds either says so. Surfaced by `metaensemble perf` so Principals can see whether MetaEnsemble's orchestration overhead is being amortized by prompt caching.
 
 ### `orchestration_tokens`
 **Shape:** INTEGER column on `runs`, default 0.

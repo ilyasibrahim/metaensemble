@@ -19,6 +19,7 @@ from metaensemble.hooks._common import (  # noqa: E402
     db_path,
     migration_sql,
 )
+from metaensemble.lib.continuity import token_caveat  # noqa: E402
 from metaensemble.lib.ledger import Ledger  # noqa: E402
 
 
@@ -113,10 +114,11 @@ def render() -> str:
         lines.append(f"| `{entry.alias}` | {entry.role_id} | {entry.run_count} |")
 
     window_tokens = window_burn.total_tokens_in + window_burn.total_tokens_out
+    caveat = token_caveat(window_burn.floor_runs, window_burn.estimated_runs)
     lines.extend([
         "",
         f"- Current window `{window_id}`: {window_burn.total_runs} Run(s), "
-        f"{window_tokens:,} tokens (dispatched Runs only)",
+        f"{window_tokens:,} tokens (dispatched Runs only{'; ' + caveat if caveat else ''})",
     ])
     return "\n".join(lines)
 

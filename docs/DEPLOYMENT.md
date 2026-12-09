@@ -28,12 +28,24 @@ In practice:
 
 - A session opened in a subfolder of an adopted project records into the project. No state folder appears in the subfolder.
 - A session opened in a folder nobody adopted, in a parent folder above several projects, or in the home directory records nothing and creates nothing. The home directory and the filesystem root cannot be adopted at all.
-- A linked git worktree has no `.metaensemble/` of its own (the folder is ignored by git), so a session there records into the main checkout's project.
+- A linked git worktree has no `.metaensemble/` of its own (the folder is ignored by git), so a session there records into the main checkout's project. The worktree has to be one git knows about: a folder whose `.git` file points into a project that does not list it as a worktree is not part of that project.
 - A dispatch can name its project explicitly with a `[project: /abs/path]` marker in the prompt, which is how a session above several projects dispatches into one of them.
 - `metaensemble unadopt` removes the record. The project's `.metaensemble/` stays, and the hooks stop acting there.
-- The record has to have been made on this machine. Adopting also notes the adoption in your own list at `~/.metaensemble/adopted-projects.json`, and a record that is not on that list is ignored. A repository you clone that happens to contain `.metaensemble/adoption.json`, or a project folder you copy from another machine, is therefore inert until you run `metaensemble adopt` in it. Session start, `metaensemble doctor` and `metaensemble projects` (status `needs adopt`) tell you when a folder is in that state. If you delete `~/.metaensemble/`, every project needs `metaensemble adopt` once more; its Ledger and reports are untouched.
+- The record has to have been made on this machine, for this folder. Adopting also notes the adoption in your own list at `~/.metaensemble/adopted-projects.json`, with the folder it was made in, and a record is ignored unless that list names the folder it is found in. A repository you clone that happens to contain `.metaensemble/adoption.json`, or a project folder you copy from another machine, is therefore inert until you run `metaensemble adopt` in it. So is a copy of a project you adopted on this machine, and a project you moved or renamed (next section). Session start, `metaensemble doctor` and `metaensemble projects` (status `needs adopt`) tell you when a folder is in that state. If you delete `~/.metaensemble/`, every project needs `metaensemble adopt` once more; its Ledger and reports are untouched.
 
 Commands follow the same rule: `metaensemble standup`, `ledger`, `backup` and the rest work from any subfolder of the project, and outside a project they say so and create nothing.
+
+### Moving, renaming or copying a project
+
+An adoption belongs to the folder it was made in. The adoption record is a file and travels with the folder. The trust does not.
+
+- **You moved or renamed the project.** The hooks stop acting in it. Session start says that the folder carries an adoption record made for another folder, and names that folder. Run `metaensemble adopt` in the project where it now is. It keeps the record, the Ledger and everything else under `.metaensemble/`, and brings your list up to date with the new location. `adopt` says: "Adopting it here records this folder as where the project is now."
+- **You copied the project.** The copy carries the original's record and is not adopted. Nothing is recorded in it, and the check commands in its `quality.yaml` are not run. If you want the copy to be a project of its own, run `metaensemble adopt` in it. The copy gets a new adoption record, and the original stays adopted. `adopt` says: "Adopting it here gives this copy an adoption record of its own; the original stays adopted." Whatever was copied along with the folder, such as the Ledger, stays in the copy as it was.
+- **`metaensemble unadopt` in a copy** removes the copy's record only. The original stays adopted.
+- **A link to the project folder** is the same folder, and needs nothing. Folders are compared as folders, not as text.
+- **A linked git worktree** is not a copy. It has no `.metaensemble/` of its own, and a session in it records into the main checkout's project, as before. If you move a worktree by hand, run `git worktree repair` so that the project's git data names it again.
+
+`adopt --dry-run` in any of these folders says which case it found and changes nothing.
 
 ### Upgrading from a version before 0.4.0
 
@@ -232,11 +244,14 @@ list sent with `Stop` when the runtime provides them. Tested on Claude Code
 2.1.334. Support is decided by what an event carries, not by the version
 number, so an untested version behaves the same way. A runtime that lacks an
 event or a field degrades rather than breaks: without `SubagentStart` a
-standing Executor is not handed its history; without `background_tasks` no
-stop is confirmed, and a background Run is recorded when its session ends;
-without `SessionEnd` as well, it is recorded after seven days or by
+standing Executor is not handed its history; without `background_tasks`, or
+with an entry on that list the hooks cannot read, no
+stop is confirmed, and a background Run is recorded when its session ends,
+as `unknown` with its report when it was seen to stop and as `interrupted`
+when it was not; without `SessionEnd` as well, its record is closed as
+`unknown` at the first session start after seven days, or by
 `metaensemble reconcile`. Where an event does not carry what the hooks read,
-the Run is recorded as `unknown`.
+the Run is recorded as `unknown`, never as completed.
 
 **Concurrency.** Several sessions in one project on one machine are handled:
 each settles only its own Runs, and a Run is inserted once. The Ledger is a
@@ -344,8 +359,9 @@ metaensemble unadopt --purge-state
 metaensemble user-teardown --purge-state
 ```
 
-The reconcile step records every Run still pending (as `unknown` where
-nothing showed how it ended) before the purge removes project state. To
+The reconcile step closes the record of every Run still pending, as
+`unknown` and with its last report where it gave one, before the purge
+removes project state. To
 keep the Ledger itself, run `metaensemble backup -o <dir>` first. The two rollback commands then
 remove managed hooks, commands, skills, output styles, the project
 `.metaensemble/`, and `~/.metaensemble/`. They intentionally leave the
@@ -558,11 +574,12 @@ metaensemble user-teardown --purge-state
 #   user-layer Roles, install history, rate-limit cache)
 
 metaensemble reconcile [--older-than-minutes N] [--dry-run]
-# → record every Run that has been pending for more than N minutes
-#   (default 0 = all): from its stop when one was seen, otherwise as
-#   outcome=`unknown` (or `budget_exceeded` when the transcript shows a
-#   budget kill). Use it when you know the dispatches are over, and
-#   before any destructive cleanup.
+# → close the record of every Run that has been pending for more than
+#   N minutes (default 0 = all) as outcome=`unknown` (or `budget_exceeded`
+#   when the transcript shows a budget kill). A Run that was seen to stop
+#   keeps its report. Your word that a Run is over does not show how it
+#   ended, so none is recorded as completed. Use it when you know the
+#   dispatches are over, and before any destructive cleanup.
 
 # Full local rollback (project + user) — chain the two purge-state forms:
 metaensemble unadopt --purge-state          # from each adopted project

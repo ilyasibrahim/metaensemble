@@ -3,15 +3,16 @@
 These tests drive `metaensemble.lib.lifecycle` directly. The rules:
 
 - at the end of a turn, a background Run the runtime no longer lists is over,
-  and that confirms its last stop was the end; one it still lists is left
-  alone; when the runtime could not be asked, nothing is confirmed and
-  background Runs wait;
+  and that confirms its last stop was the end, unless the runtime listed it
+  as running after that stop; one it still lists is left alone; when the
+  runtime could not be asked, nothing is confirmed and background Runs wait;
 - when the session is seen to end, everything it still has pending is over;
 - at the start of another session, nothing of another session's is closed
   until the horizon, whether or not a stop was seen;
-- `metaensemble reconcile` is a person saying the Runs are over;
-- a stop that was seen and never confirmed supplies the report and not an
-  exact end time.
+- `metaensemble reconcile` is a person closing the records;
+- a stop that was seen and never confirmed supplies the report and nothing
+  else: however the record is closed afterwards, it never says the Run
+  completed.
 """
 from __future__ import annotations
 
@@ -23,7 +24,7 @@ from pathlib import Path
 import pytest
 
 from metaensemble.lib import session_index
-from metaensemble.lib.ledger import Ledger
+from metaensemble.lib.ledger import Ledger, ended_ts_is
 from metaensemble.lib.lifecycle import (
     END_HORIZON,
     END_NOT_LISTED,
@@ -31,6 +32,7 @@ from metaensemble.lib.lifecycle import (
     END_SESSION_END,
     END_SUBAGENT_STOP,
     END_TURN_ENDED,
+    record_stop,
     settle_by_operator,
     settle_session_end,
     settle_stale,
@@ -97,6 +99,27 @@ def _listed(agent: str) -> list[dict]:
     return [{"id": agent, "type": "subagent", "status": "running"}]
 
 
+def _report(state: Path, row: dict) -> str:
+    """The Run's saved output."""
+    return (state.parent.parent / row["deliverable_path"]).read_text().strip()
+
+
+def _stopped(ago: timedelta, said: str = "Done.", **kw) -> PendingRun:
+    """A background Run whose stop was seen `ago`."""
+    run = _background(**kw)
+    run.extra["stop"] = {"ts": (datetime.now(timezone.utc) - ago).isoformat(), "last_message": said,
+                         "agent_transcript": None}
+    return run
+
+
+# How long before the runtime's listing the stop was seen. The rule is the
+# same for all of them: no number of seconds decides anything.
+GAPS = pytest.mark.parametrize(
+    "gap", [timedelta(0), timedelta(seconds=1), timedelta(seconds=6), timedelta(days=200)],
+    ids=["the same moment", "a second", "six seconds", "months"],
+)
+
+
 # --- the end of a turn ------------------------------------------------------
 
 
@@ -132,6 +155,7 @@ def test_background_run_no_longer_listed_is_written_from_its_stop(state_root):
     assert row["end_evidence"] == END_SUBAGENT_STOP and row["end_exact"] == 1
     assert row["ended_ts"] == "2026-05-19T07:30:00+00:00"
     assert row["reported_outcome"] == "ok" and row["runtime_outcome"] == "completed"
+    assert ended_ts_is(row["end_evidence"]) == "ended_at"
 
 
 def test_background_run_no_longer_listed_without_a_stop_is_unknown(state_root):
@@ -139,6 +163,7 @@ def test_background_run_no_longer_listed_without_a_stop_is_unknown(state_root):
     settle_turn([state_root], "sess-A", [])
     row = _rows(state_root)[0]
     assert row["outcome"] == "unknown" and row["end_evidence"] == END_NOT_LISTED and row["end_exact"] == 0
+    assert row["runtime_outcome"] == "ended_unobserved" and ended_ts_is(row["end_evidence"]) == "ended_by"
 
 
 def test_when_the_runtime_cannot_be_asked_a_stop_alone_closes_nothing(state_root):
@@ -151,29 +176,55 @@ def test_when_the_runtime_cannot_be_asked_a_stop_alone_closes_nothing(state_root
     assert sorted(p.run_id for p in iter_pending(state_root)) == ["run-seen", "run-unseen"]
 
 
-def test_an_agent_listed_well_after_its_stop_carried_on(state_root):
-    """Listed as running long after the stop: the stop did not end the Run."""
-    write_pending(state_root, _background(stop="First attempt."))     # stopped months ago
+@GAPS
+def test_a_run_listed_as_running_after_its_stop_is_not_confirmed_by_that_stop(state_root, gap):
+    """Listed as running after the stop, the Run is no longer taken to have ended
+    at it. A list drawn up a moment before the stop looks the same from here as
+    a stop that was blocked, so the answer does not depend on how soon it was."""
+    write_pending(state_root, _stopped(gap))
     assert settle_turn([state_root], "sess-A", _listed("AG1")) == []
     assert iter_pending(state_root)[0].extra["stop"].get("seen_running_after")
 
-    # Gone from the list later, with no further stop seen: its end was not observed.
+    # Gone from the list later, with no further stop seen: it is over, and nobody saw how.
     settle_turn([state_root], "sess-A", [])
     row = _rows(state_root)[0]
-    assert row["outcome"] == "unknown" and row["end_evidence"] == END_NOT_LISTED and row["end_exact"] == 0
-    assert "carried on after its last observed stop" in row["failure_reason"]
+    assert row["outcome"] == "unknown" and row["runtime_outcome"] == "ended_unobserved"
+    assert row["end_evidence"] == END_NOT_LISTED and row["end_exact"] == 0
+    assert "listed the Run as running after its last observed stop" in row["failure_reason"]
     assert row["reported_outcome"] == "ok", "what it said at that stop is kept as what it reported"
+    assert _report(state_root, row) == "Done." and row["verified_state"] == "not_run"
 
 
-def test_an_agent_listed_in_the_same_moment_as_its_stop_did_not_carry_on(state_root):
-    run = _background()
-    run.extra["stop"] = {"ts": _now(), "last_message": "Done.", "agent_transcript": None}
-    write_pending(state_root, run)
-    assert settle_turn([state_root], "sess-A", _listed("AG1")) == []
-    assert "seen_running_after" not in iter_pending(state_root)[0].extra["stop"]
-    settle_turn([state_root], "sess-A", [])
+def test_a_later_stop_that_the_runtime_confirms_is_the_end(state_root):
+    """Listed as running after a first stop, the Run stops again. Its session then
+    sees that the runtime no longer lists it. That later stop is confirmed: the
+    Run completed, at that time, with what it said then."""
+    write_pending(state_root, _stopped(timedelta(seconds=30), "First attempt."))
+    settle_turn([state_root], "sess-A", _listed("AG1"))
+    record_stop([state_root], agent_id="AG1", last_message="Second attempt. All tests pass.",
+                agent_transcript=None, session_id="sess-A")
+    second = iter_pending(state_root)[0].extra["stop"]
+    assert "seen_running_after" not in second, "a new stop starts with nothing held against it"
+
+    written = settle_turn([state_root], "sess-A", [])
+    assert [w.outcome for w in written] == ["ok"]
     row = _rows(state_root)[0]
-    assert row["outcome"] == "ok" and row["end_evidence"] == END_SUBAGENT_STOP and row["end_exact"] == 1
+    assert row["runtime_outcome"] == "completed" and row["reported_outcome"] == "ok"
+    assert row["end_evidence"] == END_SUBAGENT_STOP and row["end_exact"] == 1
+    assert row["ended_ts"] == second["ts"] and row["failure_reason"] is None
+    assert _report(state_root, row) == "Second attempt. All tests pass."
+
+
+def test_a_stop_seen_under_another_session_gives_that_session_nothing_to_confirm(state_root):
+    """An agent can stop under a session id other than the one that dispatched it
+    (after `/clear`). The stop is stored on its Run. The other session's turn
+    ending confirms nothing: it has no pending Run of its own to confirm."""
+    write_pending(state_root, _background())                      # dispatched by sess-A
+    record_stop([state_root], agent_id="AG1", last_message="Done.", agent_transcript=None,
+                session_id="sess-B")
+    assert settle_turn([state_root], "sess-B", []) == []
+    assert _rows(state_root) == []
+    assert iter_pending(state_root)[0].extra["stop"]["last_message"] == "Done."
 
 
 def test_settling_twice_writes_one_row(state_root):
@@ -203,25 +254,63 @@ def test_session_end_records_a_running_run_as_interrupted(state_root):
     assert row["tokens_out"] == 0 and row["verified_state"] == "not_run"
 
 
-def test_session_end_writes_a_stopped_run_from_its_stop_without_an_exact_end(state_root):
-    """The stop supplies the report. Nothing confirmed it was the end, so its
-    time is not recorded as the end: the Run is closed with "ended by"."""
+def test_session_end_after_an_unconfirmed_stop_keeps_the_report_and_claims_nothing(state_root):
+    """The session ending shows its Runs are over. It does not show that a stop
+    seen earlier was the end, or that the Run completed."""
     write_pending(state_root, _background(stop="All done."))
-    settle_session_end([state_root], "sess-A")
+    written = settle_session_end([state_root], "sess-A")
+    assert [w.outcome for w in written] == ["unknown"]
     row = _rows(state_root)[0]
-    assert row["outcome"] == "ok" and row["reported_outcome"] == "ok" and row["runtime_outcome"] == "completed"
+    assert row["outcome"] == "unknown" and row["runtime_outcome"] == "ended_unobserved"
+    assert row["reported_outcome"] == "ok" and _report(state_root, row) == "All done."
     assert row["end_evidence"] == END_SESSION_END and row["end_exact"] == 0
-    assert row["ended_ts"] != "2026-05-19T07:30:00+00:00"
+    assert row["ended_ts"] != "2026-05-19T07:30:00+00:00", "the time of the stop was recorded as the end"
+    assert "nothing confirmed that the stop was its end" in row["failure_reason"]
+    assert row["verified_state"] == "not_run"
 
 
-def test_session_end_after_a_stop_that_did_not_end_the_run_is_interrupted(state_root):
-    write_pending(state_root, _background(stop="First attempt."))
-    settle_turn([state_root], "sess-A", _listed("AG1"))            # still running, long after the stop
-    settle_session_end([state_root], "sess-A")
+# --- closing a record is not evidence -----------------------------------------
+#
+# After a stop that nothing confirmed, a record can be closed three ways: its
+# session ends, the horizon passes, or a person runs `metaensemble reconcile`.
+# Before any of them the runtime may have listed the Run as running: at once,
+# or later. In every combination the Run keeps its report and what it claims,
+# and is never recorded as completed.
+
+CLOSINGS = {
+    # how the record is closed: (do it, end_evidence, runtime_outcome, what ended_ts is)
+    "session end": (lambda state: settle_session_end([state], "sess-A"),
+                    END_SESSION_END, "ended_unobserved", "ended_by"),
+    "horizon": (lambda state: settle_stale(state, current_session="sess-new"),
+                END_HORIZON, "unknown", "closed_at"),
+    "operator": (lambda state: settle_by_operator(state),
+                 END_OPERATOR, "unknown", "closed_at"),
+}
+
+
+@pytest.mark.parametrize("closing", sorted(CLOSINGS))
+@pytest.mark.parametrize("listed", [None, timedelta(0), timedelta(seconds=6), timedelta(days=200)],
+                         ids=["not listed again", "listed at once", "listed six seconds later",
+                              "listed months later"])
+def test_no_closing_after_an_unconfirmed_stop_says_the_run_completed(state_root, closing, listed):
+    close, evidence, runtime, time_is = CLOSINGS[closing]
+    started = (datetime.now(timezone.utc) - timedelta(days=300)).isoformat()      # past any horizon
+    write_pending(state_root, _stopped(listed or timedelta(0), started=started))
+    if listed is not None:
+        assert settle_turn([state_root], "sess-A", _listed("AG1")) == []
+
+    close(state_root)
+
     row = _rows(state_root)[0]
-    assert row["outcome"] == "interrupted" and row["runtime_outcome"] == "ended_unobserved"
-    assert row["end_evidence"] == END_SESSION_END and row["end_exact"] == 0
-    assert "did not end it" in row["failure_reason"]
+    assert row["runtime_outcome"] == runtime, "closing the record was taken as evidence the Run completed"
+    assert row["outcome"] == "unknown"
+    assert row["reported_outcome"] == "ok" and _report(state_root, row) == "Done."
+    assert row["end_evidence"] == evidence and row["end_exact"] == 0
+    assert ended_ts_is(row["end_evidence"]) == time_is
+    assert row["verified_state"] == "not_run"
+    was_listed = "listed the Run as running after its last observed stop" in row["failure_reason"]
+    assert was_listed == (listed is not None), row["failure_reason"]
+    assert iter_pending(state_root) == []
 
 
 def test_session_end_forgets_the_session_index(state_root, isolated_home):
@@ -281,6 +370,9 @@ def test_past_the_horizon_a_run_is_unknown_with_no_invented_end(state_root):
     row = _rows(state_root)[0]
     assert row["end_evidence"] == END_HORIZON and row["end_exact"] == 0
     assert row["tokens_out"] == 0
+    # The horizon is how long a record is kept open. Reaching it does not show the Run ended.
+    assert row["runtime_outcome"] == "unknown" and ended_ts_is(row["end_evidence"]) == "closed_at"
+    assert "retention horizon" in row["failure_reason"]
 
 
 def test_another_session_starting_closes_nothing_even_after_a_stop(state_root):
@@ -292,14 +384,18 @@ def test_another_session_starting_closes_nothing_even_after_a_stop(state_root):
     assert _rows(state_root) == [] and len(iter_pending(state_root)) == 1
 
 
-def test_past_the_horizon_a_stopped_run_is_closed_from_its_stop_without_an_exact_end(state_root):
+def test_past_the_horizon_a_stopped_run_is_closed_as_unknown_with_its_report(state_root):
     old = (datetime.now(timezone.utc) - timedelta(days=9)).isoformat()
     write_pending(state_root, _background(stop="Done.", started=old))
     written, unresolved = settle_stale(state_root, current_session="sess-new")
-    assert [w.outcome for w in written] == ["ok"] and unresolved == []
+    assert [w.outcome for w in written] == ["unknown"] and unresolved == []
     row = _rows(state_root)[0]
+    assert row["runtime_outcome"] == "unknown" and row["reported_outcome"] == "ok"
     assert row["end_evidence"] == END_HORIZON and row["end_exact"] == 0
     assert row["ended_ts"] != "2026-05-19T07:30:00+00:00"
+    assert "retention horizon" in row["failure_reason"]
+    assert "nothing confirmed that the stop was its end" in row["failure_reason"]
+    assert _report(state_root, row) == "Done."
 
 
 def test_the_starting_sessions_own_runs_are_not_touched(state_root):
@@ -349,16 +445,23 @@ def test_model_tier_given_as_an_object_is_recorded_as_text(state_root):
 # --- the operator's command -------------------------------------------------
 
 
-def test_operator_closes_pending_runs_as_unknown(state_root):
+def test_operator_closes_every_pending_record_as_unknown(state_root):
+    """A person asking for the records to be closed is not evidence of how the
+    Runs ended, or that they have. That holds for one that was seen to stop."""
     write_pending(state_root, _background("run-seen", "AG1", stop="Done."))
     write_pending(state_root, _background("run-unseen", "AG2"))
     closed = settle_by_operator(state_root)
-    assert sorted(c.outcome for c in closed) == ["ok", "unknown"]
+    assert sorted(c.outcome for c in closed) == ["unknown", "unknown"]
     by_id = {r["run_id"]: r for r in _rows(state_root)}
-    assert by_id["run-unseen"]["end_evidence"] == END_OPERATOR
-    assert "metaensemble reconcile" in by_id["run-unseen"]["failure_reason"]
-    # The one that was seen to stop keeps its report, and no exact end either.
-    assert by_id["run-seen"]["end_evidence"] == END_OPERATOR and by_id["run-seen"]["end_exact"] == 0
+    for row in by_id.values():
+        assert row["runtime_outcome"] == "unknown" and row["outcome"] == "unknown"
+        assert row["end_evidence"] == END_OPERATOR and row["end_exact"] == 0
+        assert "metaensemble reconcile" in row["failure_reason"]
+    # The one that was seen to stop keeps its report, and what it reported.
+    assert by_id["run-seen"]["reported_outcome"] == "ok"
+    assert _report(state_root, by_id["run-seen"]) == "Done."
+    assert "nothing confirmed that the stop was its end" in by_id["run-seen"]["failure_reason"]
+    assert by_id["run-unseen"]["reported_outcome"] is None
 
 
 def test_operator_dry_run_and_age_filter_write_nothing(state_root):
@@ -373,6 +476,105 @@ def test_nothing_pending_is_nothing_to_do(state_root):
     assert settle_session_end([state_root], "sess-A") == []
     assert settle_stale(state_root) == ([], [])
     assert settle_by_operator(state_root) == []
+
+
+# --- what the Ledger itself refuses ---------------------------------------------
+
+
+@pytest.mark.parametrize("claim, why", [
+    (dict(outcome="ok", runtime_outcome="completed", end_evidence="operator", end_exact=0), "needs a delivered result"),
+    (dict(outcome="ok", runtime_outcome="completed", end_evidence="horizon", end_exact=0), "needs a delivered result"),
+    (dict(outcome="ok", runtime_outcome="completed", end_evidence="session_end", end_exact=0), "needs a delivered result"),
+    (dict(outcome="ok", runtime_outcome="completed", end_evidence="not_listed", end_exact=0), "needs a delivered result"),
+    (dict(outcome="ok", runtime_outcome="ended_unobserved", end_evidence="session_end", end_exact=0), "needs runtime_outcome"),
+    (dict(outcome="partial", runtime_outcome="unknown", end_evidence="operator", end_exact=0), "needs runtime_outcome"),
+    (dict(outcome="unknown", runtime_outcome="unknown", end_evidence="operator", end_exact=1), "end_exact must be 0"),
+    (dict(outcome="ok", runtime_outcome="completed", end_evidence="subagent_stop", end_exact=0), "end_exact must be 1"),
+    (dict(outcome="unknown", runtime_outcome="unknown", end_evidence="somebody said so", end_exact=0), "end_evidence must be one of"),
+    # A claim with no observation named under it.
+    (dict(outcome="ok", runtime_outcome="completed"), "names no end_evidence"),
+    (dict(outcome="ok", tokens_source="transcript"), "names no end_evidence"),
+    (dict(outcome="ok", end_exact=1), "names no end_evidence"),
+    # A check result, or a whole-Run token figure, on a Run that was not seen to end.
+    (dict(outcome="unknown", runtime_outcome="ended_unobserved", end_evidence="session_end", end_exact=0,
+          verified_state="verified"), "verified_state 'verified' needs runtime_outcome 'completed'"),
+    (dict(outcome="unknown", runtime_outcome="ended_unobserved", end_evidence="session_end", end_exact=0,
+          tokens_source="transcript"), "needs an observed end"),
+    (dict(outcome="unknown", runtime_outcome="unknown", end_evidence="operator", end_exact=0,
+          tokens_source="transcript"), "needs an observed end"),
+])
+def test_the_ledger_refuses_a_row_that_says_more_than_its_evidence(state_root, claim, why):
+    """The rule does not rest on every caller getting it right. A row that says a
+    Run completed without a delivered result or a confirmed stop is refused when
+    it is written, as is an `ok` that the runtime did not show completing."""
+    from metaensemble.lib.ledger import Run
+
+    ledger = Ledger(db_path=state_root / "department.db")
+    try:
+        with pytest.raises(ValueError, match=why):
+            ledger.append_run(Run(
+                run_id="run-claim", executor_id="exec-1", task_id="task-001", model="sonnet",
+                tokens_in=1, tokens_out=1, window_id="2026-05-19T07",
+                started_ts="2026-05-19T07:00:00+00:00", ended_ts="2026-05-19T07:30:00+00:00", **claim,
+            ))
+    finally:
+        ledger.close()
+    assert _rows(state_root) == []
+
+
+def test_the_ledger_accepts_the_rows_the_rules_produce(state_root):
+    from metaensemble.lib.ledger import Run
+
+    good = [
+        dict(outcome="ok", runtime_outcome="completed", end_evidence="tool_result", end_exact=1),
+        dict(outcome="partial", runtime_outcome="completed", end_evidence="subagent_stop", end_exact=1),
+        dict(outcome="failed", runtime_outcome="failed", end_evidence="tool_failure", end_exact=1),
+        dict(outcome="unknown", runtime_outcome="completed", end_evidence="tool_result", end_exact=1),
+        dict(outcome="interrupted", runtime_outcome="ended_unobserved", end_evidence="session_end", end_exact=0),
+        dict(outcome="unknown", runtime_outcome="unknown", end_evidence="horizon", end_exact=0),
+        dict(outcome="ok", runtime_outcome="completed", end_evidence="subagent_stop", end_exact=1,
+             tokens_source="transcript", verified_state="verified"),
+        dict(outcome="unknown", runtime_outcome="ended_unobserved", end_evidence="not_listed", end_exact=0,
+             tokens_source="transcript_partial", verified_state="not_run", reported_outcome="ok"),
+        # A Run recorded before the evidence was stored names none, and is taken as it is.
+        dict(outcome="ok"),
+    ]
+    ledger = Ledger(db_path=state_root / "department.db")
+    try:
+        for index, claim in enumerate(good):
+            assert ledger.append_run(Run(
+                run_id=f"run-{index}", executor_id="exec-1", task_id="task-001", model="sonnet",
+                tokens_in=1, tokens_out=1, window_id="2026-05-19T07",
+                started_ts="2026-05-19T07:00:00+00:00", ended_ts="2026-05-19T07:30:00+00:00", **claim,
+            ))
+    finally:
+        ledger.close()
+    assert len(_rows(state_root)) == len(good)
+
+
+def test_the_ledger_refuses_a_token_label_nobody_can_read(state_root):
+    """A figure has to say what it is. A row whose label is not one of the four
+    is refused, so no writer can store a total under a name that means nothing."""
+    from metaensemble.lib.ledger import Run, tokens_are
+
+    assert [tokens_are(source) for source in (
+        "transcript", "transcript_partial", "result_last_request", "estimate", None, "",
+    )] == ["whole_run", "floor", "floor", "estimate", None, None]
+
+    ledger = Ledger(db_path=state_root / "department.db")
+    try:
+        for label in ("transcript_plus_last_request", "exact", "whole_run"):
+            with pytest.raises(ValueError, match="tokens_source must be one of"):
+                ledger.append_run(Run(
+                    run_id=f"run-{label}", executor_id="exec-1", task_id="task-001", model="sonnet",
+                    tokens_in=1, tokens_out=1, window_id="2026-05-19T07",
+                    started_ts="2026-05-19T07:00:00+00:00", ended_ts="2026-05-19T07:30:00+00:00",
+                    outcome="ok", tokens_source=label,
+                    runtime_outcome="completed", end_evidence="tool_result", end_exact=1,
+                ))
+    finally:
+        ledger.close()
+    assert _rows(state_root) == []
 
 
 # --- the schema -------------------------------------------------------------

@@ -599,17 +599,18 @@ def check_project_state() -> CheckResult:
         )
 
     if not adopted:
-        from metaensemble.lib.project import has_legacy_adoption, has_unrecognized_adoption
+        from metaensemble.lib.project import (
+            has_legacy_adoption,
+            has_unrecognized_adoption,
+            unrecognized_adoption_reason,
+        )
 
         if has_unrecognized_adoption(root):
             return CheckResult(
                 check_id="C4",
                 title="Project state directory initialized",
                 status="WARN",
-                detail=(
-                    f"{root} carries an adoption record that was not made on this machine (a cloned "
-                    "or copied folder). The hooks do not act here."
-                ),
+                detail=f"{root} {unrecognized_adoption_reason(root)}. The hooks do not act here.",
                 remediation=(
                     "If you trust this folder, run `metaensemble adopt` here. Adopting means its "
                     "`.metaensemble/` is trusted, including any check commands in `quality.yaml`, "
@@ -1494,8 +1495,9 @@ def check_pending_sidecar_hygiene(
     (`pending-run-quarantined`); after that, nothing tells the Principal
     the file exists. A record that has been pending for longer than
     `stale_after` is a different signal. A Run stays pending until there is
-    evidence of how it ended, and is recorded as `unknown` once it passes
-    the horizon (seven days by default), so a day-old record is not wrong.
+    evidence of how it ended, and its record is closed as `unknown` at the
+    first session start after the horizon (seven days by default, a retention
+    setting and not a sign that the Run ended), so a day-old record is not wrong.
     It is worth a look: the session it belonged to may have died without
     being seen to end. Age is the record's `started_ts`, file mtime as
     fallback. Records that do not parse as JSON count toward the WARN
@@ -1583,11 +1585,12 @@ def check_pending_sidecar_hygiene(
         )
     if stale:
         remediation_parts.append(
-            "A Run stays pending until its end is confirmed, and is closed after "
-            "the horizon (seven days by default): from its last report when it "
-            "was seen to stop, otherwise as `unknown`. If you know these are "
-            "over, run `metaensemble reconcile` from the project root to record "
-            "them now. If they keep appearing, check C2 (hook wiring)."
+            "A Run stays pending until its end is confirmed. Its record is closed "
+            "as `unknown` at the first session start after the horizon (seven days "
+            "by default), keeping the report of its last stop when it had one. If "
+            "you know these are over, run `metaensemble reconcile` from the project "
+            "root to close them now, also as `unknown`. If they keep appearing, "
+            "check C2 (hook wiring)."
         )
     if unreadable:
         remediation_parts.append(

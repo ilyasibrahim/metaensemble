@@ -3908,8 +3908,9 @@ class DiscoveredProject:
     has_ledger_db: bool
     run_count: int = 0
     last_run_ts: str | None = None
-    # `adopted`: has an adoption record made on this machine. `needs adopt`:
-    # carries a record made elsewhere. `needs migrate`: adopted by a version
+    # `adopted`: has an adoption record made on this machine, for this folder.
+    # `needs adopt`: carries a record made on another machine or for another
+    # folder. `needs migrate`: adopted by a version
     # before 0.4.0. `stray state`: a state folder and nothing that says the
     # folder was adopted. `not adopted`: none of these.
     status: str = "not adopted"
@@ -4074,8 +4075,10 @@ def render_projects(projects: list[DiscoveredProject]) -> str:
         runs = str(p.run_count) if p.has_ledger_db else "—"
         lines.append(f"| {p.status} | {runs} | {last} | `{p.path}` |")
     notes = {
-        "needs adopt": "`needs adopt`: carries an adoption record that was not made on this machine. "
-                       "The hooks do not act there until you run `metaensemble adopt` in it.",
+        "needs adopt": "`needs adopt`: carries an adoption record that does not count there. It was "
+                       "not made on this machine, or it was made for another folder and this one is "
+                       "a copy of it or is where it was moved to. The hooks do not act there until "
+                       "you run `metaensemble adopt` in it.",
         "needs migrate": "`needs migrate`: adopted by an earlier version. Nothing is recorded there "
                          "until you run `metaensemble migrate` in it.",
         "stray state": "`stray state`: a state folder in a place that never adopted the framework. "

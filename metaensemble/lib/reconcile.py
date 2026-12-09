@@ -6,10 +6,11 @@ is still going, so that sweep is gone. A pending Run is now written to the
 Ledger only on evidence (see `lib/lifecycle.py`), and one with none stays
 pending until the horizon passes.
 
-This command is the manual path: the operator knows the Runs are over. A Run
-that was seen to stop is written from the report of that stop; the rest are
-recorded as `unknown`, because the operator knows they ended, not how. Either
-way the end is recorded as "ended by" now, an upper bound.
+This command is the manual path, for the Runs that will never produce
+evidence. A person asking is not evidence of how a Run ended, or that it has:
+every record closed here is `unknown`, and the time written is when the record
+was closed. A Run that was seen to stop keeps the report of that stop and what
+it reported.
 """
 from __future__ import annotations
 

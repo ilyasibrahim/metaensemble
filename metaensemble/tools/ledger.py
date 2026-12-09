@@ -26,8 +26,18 @@ from metaensemble.hooks._common import (  # noqa: E402
     migration_sql,
     state_dir,
 )
-from metaensemble.lib.continuity import REPORTED_LEGEND, outcome_label, pending_line  # noqa: E402
-from metaensemble.lib.ledger import Ledger, Run  # noqa: E402
+from metaensemble.lib.continuity import (  # noqa: E402
+    ESTIMATE_LEGEND,
+    FLOOR_LEGEND,
+    REPORTED_LEGEND,
+    UNCONFIRMED_LEGEND,
+    claims_without_an_end,
+    outcome_label,
+    pending_line,
+    token_caveat,
+    tokens_mark,
+)
+from metaensemble.lib.ledger import ESTIMATE, FLOOR, Ledger, Run, tokens_are  # noqa: E402
 
 
 def _format_runs(runs: list[Run]) -> str:
@@ -43,12 +53,23 @@ def _format_runs(runs: list[Run]) -> str:
             f"| `{r.executor_id[:8]}...` "
             f"| {r.task_id} "
             f"| {r.model} "
-            f"| {r.tokens_in:,} / {r.tokens_out:,} "
+            f"| {tokens_mark(r)}{r.tokens_in:,} / {r.tokens_out:,} "
             f"| {r.window_id} "
             f"| {outcome_label(r)} |"
         )
+    # Only the notes the table needs: each explains a mark or a label in it.
+    notes = []
     if any(r.outcome == "ok" and r.verified_state != "verified" for r in runs):
-        lines.extend(["", REPORTED_LEGEND])
+        notes.append(REPORTED_LEGEND)
+    if any(claims_without_an_end(r) for r in runs):
+        notes.append(UNCONFIRMED_LEGEND)
+    kinds = {tokens_are(r.tokens_source) for r in runs}
+    if FLOOR in kinds:
+        notes.append(FLOOR_LEGEND)
+    if ESTIMATE in kinds:
+        notes.append(ESTIMATE_LEGEND)
+    for note in notes:
+        lines.extend(["", note])
     return "\n".join(lines)
 
 
@@ -90,6 +111,9 @@ def _cmd_window(ledger: Ledger, args) -> str:
         f"- Tokens out: {summary.total_tokens_out:,}",
         f"- Total: {summary.total_tokens_in + summary.total_tokens_out:,}",
     ]
+    caveat = token_caveat(summary.floor_runs, summary.estimated_runs)
+    if caveat:
+        lines.append(f"- These figures are {caveat}")
     return "\n".join(lines)
 
 

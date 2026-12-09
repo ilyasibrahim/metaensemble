@@ -37,6 +37,8 @@ from metaensemble.lib.ledger import (
     Ledger,
     Role,
     Run,
+    ended_ts_is,
+    tokens_are,
 )
 
 
@@ -149,7 +151,14 @@ def _run_to_dict(run: Run) -> dict:
         "verified_state": run.verified_state,
         "end_evidence": run.end_evidence,
         "end_exact": None if run.end_exact is None else bool(run.end_exact),
+        # What `ended_ts` stands for: `ended_at` (the observed end), `ended_by`
+        # (the runtime showed the Run was over by then) or `closed_at` (only
+        # when the record was closed).
+        "ended_ts_is": ended_ts_is(run.end_evidence),
+        # Where the token figures came from, and so what they are:
+        # `whole_run`, `floor` (at least this much) or `estimate`.
         "tokens_source": run.tokens_source,
+        "tokens_are": tokens_are(run.tokens_source),
         "writer_version": run.writer_version,
         "runtime_version": run.runtime_version,
     }
@@ -332,6 +341,8 @@ def window_burn(window_id: str | None = None) -> dict:
                     "tokens_in": 0,
                     "tokens_out": 0,
                     "run_count": 0,
+                    "floor_runs": 0,
+                    "estimated_runs": 0,
                     "scope": scope,
                 }
             summary = ledger.get_window_burn(resolved_window)
@@ -340,6 +351,10 @@ def window_burn(window_id: str | None = None) -> dict:
                 "tokens_in": summary.total_tokens_in,
                 "tokens_out": summary.total_tokens_out,
                 "run_count": summary.total_runs,
+                # Runs in the totals whose figure is not the whole Run. With
+                # any `floor_runs`, the totals are at least what was used.
+                "floor_runs": summary.floor_runs,
+                "estimated_runs": summary.estimated_runs,
                 "scope": scope,
             }
     except Exception:
@@ -348,6 +363,8 @@ def window_burn(window_id: str | None = None) -> dict:
             "tokens_in": 0,
             "tokens_out": 0,
             "run_count": 0,
+            "floor_runs": 0,
+            "estimated_runs": 0,
             "scope": scope,
             "error": "ledger read failed",
         }

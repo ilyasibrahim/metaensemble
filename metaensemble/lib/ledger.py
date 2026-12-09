@@ -48,10 +48,74 @@ ALLOWED_RUN_OUTCOMES = frozenset({
 
 # What the runtime established about a Run, kept apart from what the agent
 # reported (`reported_outcome`) and from what a check verified (`verified_state`).
-RUNTIME_COMPLETED = "completed"            # a result was delivered
+RUNTIME_COMPLETED = "completed"            # a result was delivered, or a stop was confirmed
 RUNTIME_FAILED = "failed"                  # the runtime reported an error
-RUNTIME_ENDED_UNOBSERVED = "ended_unobserved"  # no longer running; nothing says how it ended
-RUNTIME_UNKNOWN = "unknown"
+RUNTIME_ENDED_UNOBSERVED = "ended_unobserved"  # the runtime showed it was over; nothing says how it ended
+RUNTIME_UNKNOWN = "unknown"                # nothing shows it ended: a person or the horizon closed the record
+
+# Which observation closed a Run (`runs.end_evidence`).
+END_TOOL_RESULT = "tool_result"          # the dispatch's own result arrived
+END_TOOL_FAILURE = "tool_failure"        # the runtime reported the dispatch failed
+END_SUBAGENT_STOP = "subagent_stop"      # a stop was observed and the runtime no longer lists the agent
+END_NOT_LISTED = "not_listed"            # the runtime no longer lists the agent; no stop confirmed as its end
+END_TURN_ENDED = "turn_ended"            # the turn ended and the foreground result never arrived
+END_SESSION_END = "session_end"          # the session was seen to end
+END_HORIZON = "horizon"                  # the record was closed after the retention horizon
+END_OPERATOR = "operator"                # the record was closed by `metaensemble reconcile`
+
+# What `ended_ts` is. It depends on the evidence and on nothing else.
+ENDED_AT = "ended_at"      # the moment the Run was seen to end
+ENDED_BY = "ended_by"      # the moment the runtime showed the Run was over: it ended then or earlier
+CLOSED_AT = "closed_at"    # the moment the record was closed: nothing shows the Run had ended by then
+
+_ENDED_TS_IS = {
+    END_TOOL_RESULT: ENDED_AT,
+    END_TOOL_FAILURE: ENDED_AT,
+    END_SUBAGENT_STOP: ENDED_AT,
+    END_NOT_LISTED: ENDED_BY,
+    END_TURN_ENDED: ENDED_BY,
+    END_SESSION_END: ENDED_BY,
+    END_HORIZON: CLOSED_AT,
+    END_OPERATOR: CLOSED_AT,
+}
+
+
+def ended_ts_is(end_evidence: str | None) -> str | None:
+    """What a Run's `ended_ts` means, given the evidence that closed it.
+
+    `ended_at`, `ended_by` or `closed_at`. None for a Run recorded before the
+    evidence was stored: nothing says what its end time stands for.
+    """
+    return _ENDED_TS_IS.get(end_evidence or "")
+
+
+# Where a Run's token figures came from (`runs.tokens_source`), and so whether
+# they are the whole Run or a floor under it.
+TOKENS_TRANSCRIPT = "transcript"                  # the agent's own transcript, which shows its last message: the whole Run
+TOKENS_TRANSCRIPT_PARTIAL = "transcript_partial"  # the agent's own transcript, not shown to be complete: at least this much
+TOKENS_LAST_REQUEST = "result_last_request"       # the final request only, from the result: at least this much
+TOKENS_ESTIMATE = "estimate"                      # nothing was reported; estimated from the text
+
+# What a token figure is, given where it came from.
+WHOLE_RUN = "whole_run"  # every request of the Run
+FLOOR = "floor"          # the Run used at least this much
+ESTIMATE = "estimate"    # a guess from the length of the text
+_TOKENS_ARE = {
+    TOKENS_TRANSCRIPT: WHOLE_RUN,
+    TOKENS_TRANSCRIPT_PARTIAL: FLOOR,
+    TOKENS_LAST_REQUEST: FLOOR,
+    TOKENS_ESTIMATE: ESTIMATE,
+}
+TOKEN_FLOOR_SOURCES = tuple(source for source, kind in _TOKENS_ARE.items() if kind == FLOOR)
+
+
+def tokens_are(tokens_source: str | None) -> str | None:
+    """What a Run's token figure is, given where it came from.
+
+    `whole_run`, `floor` or `estimate`. None for a Run recorded before the
+    source was stored: nothing says what its figure covers.
+    """
+    return _TOKENS_ARE.get(tokens_source or "")
 
 VERIFIED = "verified"                      # every enabled axis ran and passed
 VERIFIED_FAILED = "failed"                 # an axis ran and did not pass
@@ -115,8 +179,10 @@ class Run:
     runtime_outcome: str | None = None     # completed | failed | ended_unobserved | unknown
     verified_state: str | None = None      # verified | failed | partial | not_run
     end_evidence: str | None = None        # which observation closed the Run
-    end_exact: int | None = None           # 1: ended_ts is the observed end; 0: "ended by", an upper bound
-    # transcript | transcript_plus_last_request | result_last_request | estimate
+    # 1: ended_ts is the observed end. 0: it is not, and `ended_ts_is` says
+    # whether it is a time the Run had ended by, or only when the record was closed.
+    end_exact: int | None = None
+    # transcript | transcript_partial | result_last_request | estimate
     tokens_source: str | None = None
     writer_version: str | None = None      # framework version that wrote the row
     runtime_version: str | None = None     # runtime version that produced the Run
@@ -226,6 +292,10 @@ class WindowSummary:
     total_runs: int
     total_tokens_in: int
     total_tokens_out: int
+    # Runs in the totals whose figure is not the whole Run. With any of the
+    # first kind the totals are a floor too.
+    floor_runs: int = 0
+    estimated_runs: int = 0
 
 
 @dataclass(frozen=True)
@@ -255,6 +325,63 @@ _INTEGER_RUN_FIELDS = (
     "tokens_in", "tokens_out", "cache_read_tokens", "cache_create_tokens",
     "orchestration_tokens",
 )
+
+
+# The only observations that show a Run completed.
+_SHOWS_COMPLETION = frozenset({END_TOOL_RESULT, END_SUBAGENT_STOP})
+
+
+def _says_more_than_its_evidence(run: Run) -> list[str]:
+    """Ways a Run row claims more than the observation that closed it supports.
+
+    Checked for every row, whoever wrote it, so that no path can record a
+    completion on the strength of a report alone:
+
+    - a row that says what the runtime established, what its end time is, or
+      what its token figure is, has to name the observation it rests on;
+    - `completed` needs a delivered result or a confirmed stop;
+    - an `ok` or `partial` headline needs `completed`;
+    - a check result needs `completed`: a check of a Run that was not shown
+      to complete is not a check of what it left behind;
+    - `end_exact` is 1 exactly when the evidence gives the observed end;
+    - a whole-Run token figure needs an observed end: until then nothing
+      shows that the agent's transcript is all there will be.
+
+    A row from before the evidence was stored makes none of these claims and
+    is taken as it is.
+    """
+    if run.end_evidence is None:
+        claims = [
+            name for name in ("runtime_outcome", "end_exact", "tokens_source")
+            if getattr(run, name) is not None
+        ]
+        if claims:
+            return [f"{', '.join(claims)} set on a row that names no end_evidence"]
+        return []
+    if run.end_evidence not in _ENDED_TS_IS:
+        return [f"end_evidence must be one of {sorted(_ENDED_TS_IS)}, got {run.end_evidence!r}"]
+    errors: list[str] = []
+    if run.runtime_outcome == RUNTIME_COMPLETED and run.end_evidence not in _SHOWS_COMPLETION:
+        errors.append(
+            f"runtime_outcome 'completed' needs a delivered result or a confirmed stop, not {run.end_evidence!r}"
+        )
+    if run.outcome in (OUTCOME_OK, OUTCOME_PARTIAL) and run.runtime_outcome != RUNTIME_COMPLETED:
+        errors.append(
+            f"outcome {run.outcome!r} needs runtime_outcome 'completed', got {run.runtime_outcome!r}"
+        )
+    if run.verified_state not in (None, VERIFIED_NOT_RUN) and run.runtime_outcome != RUNTIME_COMPLETED:
+        errors.append(
+            f"verified_state {run.verified_state!r} needs runtime_outcome 'completed', got {run.runtime_outcome!r}"
+        )
+    seen_to_end = ended_ts_is(run.end_evidence) == ENDED_AT
+    exact = 1 if seen_to_end else 0
+    if run.end_exact is not None and run.end_exact != exact:
+        errors.append(f"end_exact must be {exact} for end_evidence {run.end_evidence!r}, got {run.end_exact!r}")
+    if run.tokens_source == TOKENS_TRANSCRIPT and not seen_to_end:
+        errors.append(
+            f"tokens_source 'transcript' (the whole Run) needs an observed end, not {run.end_evidence!r}"
+        )
+    return errors
 
 
 def _validate_run_for_persistence(run: Run) -> None:
@@ -290,6 +417,12 @@ def _validate_run_for_persistence(run: Run) -> None:
 
     if run.end_exact is not None and run.end_exact not in (0, 1):
         errors.append(f"end_exact must be 0, 1 or None, got {run.end_exact!r}")
+
+    # A label nobody can read is not a label: a figure has to say what it is.
+    if run.tokens_source is not None and run.tokens_source not in _TOKENS_ARE:
+        errors.append(f"tokens_source must be one of {sorted(_TOKENS_ARE)} or None, got {run.tokens_source!r}")
+
+    errors.extend(_says_more_than_its_evidence(run))
 
     if isinstance(run.outcome, str) and run.outcome not in ALLOWED_RUN_OUTCOMES:
         errors.append(
@@ -765,21 +898,44 @@ class Ledger:
         return [_decode(Run, row) for row in rows]
 
     def get_window_burn(self, window_id: str) -> WindowSummary:
-        """O(K) using idx_runs_window. K = runs in window."""
-        row = self._conn.execute(
-            """
-            SELECT COUNT(*)               AS cnt,
-                   COALESCE(SUM(tokens_in),  0) AS ti,
-                   COALESCE(SUM(tokens_out), 0) AS tos
-            FROM runs WHERE window_id = ?
-            """,
-            (window_id,),
-        ).fetchone()
+        """O(K) using idx_runs_window. K = runs in window.
+
+        Also counts the Runs whose figure is a floor or an estimate, so that
+        whoever shows the totals can say what they are.
+        """
+        try:
+            row = self._conn.execute(
+                """
+                SELECT COUNT(*)               AS cnt,
+                       COALESCE(SUM(tokens_in),  0) AS ti,
+                       COALESCE(SUM(tokens_out), 0) AS tos,
+                       COALESCE(SUM(tokens_source IN (?, ?)), 0) AS floors,
+                       COALESCE(SUM(tokens_source = ?), 0)       AS estimates
+                FROM runs WHERE window_id = ?
+                """,
+                (*TOKEN_FLOOR_SOURCES, TOKENS_ESTIMATE, window_id),
+            ).fetchone()
+            floors, estimates = int(row["floors"]), int(row["estimates"])
+        except sqlite3.OperationalError:
+            # A Ledger an earlier version wrote, opened for reading only and so
+            # not brought up to date: its Runs carry no label to count.
+            row = self._conn.execute(
+                """
+                SELECT COUNT(*)               AS cnt,
+                       COALESCE(SUM(tokens_in),  0) AS ti,
+                       COALESCE(SUM(tokens_out), 0) AS tos
+                FROM runs WHERE window_id = ?
+                """,
+                (window_id,),
+            ).fetchone()
+            floors = estimates = 0
         return WindowSummary(
             window_id=window_id,
             total_runs=row["cnt"],
             total_tokens_in=row["ti"],
             total_tokens_out=row["tos"],
+            floor_runs=floors,
+            estimated_runs=estimates,
         )
 
     def get_outcome_counts(self) -> dict[str, int]:

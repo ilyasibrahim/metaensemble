@@ -15,17 +15,23 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from metaensemble.lib.ledger import Executor, Ledger, Run
+from metaensemble.lib.ledger import ESTIMATE, FLOOR, Executor, Ledger, Run, tokens_are
 
 DISPATCH_HISTORY_RUNS = 5
 DISPATCH_HISTORY_CHARS = 1800
 _FILES_SHOWN = 4
 
 
+_REPORTED = ("ok", "partial", "failed")
+
+
 def outcome_label(run: Run) -> str:
     """The Run's outcome, with how far it was verified.
 
-    A reported success that no check backed is labelled as reported.
+    A reported success that no check backed is labelled as reported. A Run
+    that was not seen to end is shown with what the agent last reported, when
+    it reported anything. That is a claim, and the label keeps it apart from
+    the outcome: `unknown (reported ok)` is not an `ok`.
     """
     if run.outcome == "ok":
         if run.verified_state == "verified":
@@ -35,10 +41,53 @@ def outcome_label(run: Run) -> str:
         if run.verified_state == "partial":
             return "ok (reported; partly verified)"
         return "ok (reported)"
+    if run.outcome not in _REPORTED and run.reported_outcome in _REPORTED:
+        return f"{run.outcome} (reported {run.reported_outcome})"
     return run.outcome
 
 
+def claims_without_an_end(run: Run) -> bool:
+    """True when the Run's label carries a report that nothing confirmed."""
+    return run.outcome not in _REPORTED and run.reported_outcome in _REPORTED
+
+
 REPORTED_LEGEND = "`ok (reported)`: the agent reported success and no check verified it."
+UNCONFIRMED_LEGEND = (
+    "`unknown (reported ...)`: the agent's last report; nothing confirmed that its work ended there."
+)
+FLOOR_MARK = "≥"
+ESTIMATE_MARK = "~"
+FLOOR_LEGEND = (
+    f"`{FLOOR_MARK}`: at least this much. The agent's own record did not show its last message, "
+    "or only its final request was reported."
+)
+ESTIMATE_LEGEND = f"`{ESTIMATE_MARK}`: estimated from the length of the text. No usage was reported."
+
+
+def tokens_mark(run: Run) -> str:
+    """The mark to put before a Run's token figure, empty when it is the whole Run."""
+    kind = tokens_are(run.tokens_source)
+    if kind == FLOOR:
+        return f"{FLOOR_MARK} "
+    if kind == ESTIMATE:
+        return f"{ESTIMATE_MARK} "
+    return ""
+
+
+def token_caveat(floor_runs: int, estimated_runs: int) -> str | None:
+    """What to say beside a token total that holds figures short of the whole Run, or None."""
+    parts = []
+    if floor_runs:
+        parts.append(f"at least: {floor_runs} Run(s) counted at a floor")
+    if estimated_runs:
+        parts.append(f"{estimated_runs} Run(s) estimated")
+    return "; ".join(parts) if parts else None
+
+
+def token_caveat_for(runs: list[Run]) -> str | None:
+    """The same, for a list of Runs."""
+    kinds = [tokens_are(run.tokens_source) for run in runs]
+    return token_caveat(kinds.count(FLOOR), kinds.count(ESTIMATE))
 
 
 def outcome_mix(runs: list[Run]) -> str:
@@ -67,7 +116,7 @@ def pending_line(state_dir: Path) -> str | None:
     stopped = sum(1 for p in pending if isinstance((p.extra or {}).get("stop"), dict))
     line = f"{len(pending)} Run(s) dispatched and not yet recorded: how they ended has not been observed"
     if stopped:
-        line += f" ({stopped} seen to stop, recorded once the runtime confirms the stop was the end)"
+        line += f" ({stopped} seen to stop, recorded as completed only if the runtime confirms the stop was the end)"
     return line + "."
 
 

@@ -48,6 +48,7 @@ from metaensemble.lib.lifecycle import (  # noqa: E402
     bind_agent,
     candidate_state_dirs,
     find_by_tool_use,
+    mark_background,
     project_root_of,
     record_report,
     session_pendings,
@@ -201,6 +202,13 @@ def _run() -> int:
             except Exception as exc:
                 log_error("post-task-bind-failed", str(exc), {"run_id": pending.run_id, "agent_id": agent_id})
         else:
+            # The Run is in the background and nothing says as which agent. It
+            # is not a dispatch the session waits on, so the turn ending must
+            # not be read as its end.
+            try:
+                mark_background(state_dir, pending)
+            except Exception as exc:
+                log_error("post-task-bind-failed", str(exc), {"run_id": pending.run_id})
             log_error("post-task-launch-without-agent-id", "background launch carried no agentId",
                       {"run_id": pending.run_id})
         emit({"continue": True})
@@ -217,7 +225,6 @@ def _run() -> int:
             runtime_outcome=RUNTIME_FAILED,
             end_evidence=END_TOOL_FAILURE,
             ended_ts=now,
-            end_exact=True,
             report_text=str(payload.get("error") or ""),
             report_source=SOURCE_ERROR,
             agent_id=agent_id,
@@ -231,7 +238,6 @@ def _run() -> int:
             runtime_outcome=RUNTIME_FAILED if runtime_failed else RUNTIME_COMPLETED,
             end_evidence=END_TOOL_RESULT,
             ended_ts=now,
-            end_exact=True,
             report_text=coerce_to_text(response),
             report_source=SOURCE_RESULT,
             result=result,

@@ -16,6 +16,7 @@ from metaensemble.hooks._common import (  # noqa: E402
     migration_sql,
 )
 from metaensemble.lib.config import effective_capacity_tokens, load_budget_config  # noqa: E402
+from metaensemble.lib.continuity import token_caveat  # noqa: E402
 from metaensemble.lib.ledger import Ledger  # noqa: E402
 from metaensemble.lib.native_state import (  # noqa: E402
     SevenDayLine,
@@ -125,9 +126,10 @@ def render() -> str:
     ]
 
     # Row 1: Ledger Runs and tokens in this window (cost-accountable).
+    caveat = token_caveat(ledger_burn.floor_runs, ledger_burn.estimated_runs)
     lines.append(
         f"| Ledger    | {ledger_burn.total_runs} runs, {ledger_used:,} tokens "
-        f"| dispatched Runs only |"
+        f"| dispatched Runs only{'; ' + caveat if caveat else ''} |"
     )
 
     # Row 2: plan-window percentage. The Plan 5h row is plan-wide when

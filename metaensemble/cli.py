@@ -339,14 +339,14 @@ def cmd_manifest(args: argparse.Namespace) -> int:
 
 
 def cmd_reconcile(args: argparse.Namespace) -> int:
-    """Close pending Runs the operator knows are over.
+    """Close the records of pending Runs, on the operator's word.
 
     A pending Run is normally written to the Ledger only on evidence of how
     it ended. This command is for the ones that will never get any: a runtime
-    crash, a `kill -9`. A Run that was seen to stop is written from the
-    report of that stop. The rest are recorded as `unknown`: the operator
-    knows they ended, not how. Either way the end is recorded as "ended by"
-    now, an upper bound.
+    crash, a `kill -9`. A person asking is not such evidence, so every record
+    closed here is `unknown`: nothing shows how the Run ended, or that it
+    has. A Run that was seen to stop keeps the report of that stop and what
+    it reported. The time written is when the record was closed.
     """
     from datetime import timedelta
 
@@ -853,14 +853,35 @@ def cmd_adopt(args: argparse.Namespace) -> int:
     print(f"Adopting project: {project}")
     print(f"User-level layout (inherited): {layout.value}")
 
-    from metaensemble.lib.project import has_legacy_adoption, has_unrecognized_adoption
+    from metaensemble.lib.project import (
+        adoption_copied_from,
+        adoption_made_for,
+        has_legacy_adoption,
+        has_unrecognized_adoption,
+    )
 
     if has_unrecognized_adoption(project):
-        # A record that came with the folder. Adopting here is what makes this
-        # machine recognize it.
-        print("This folder carries an adoption record that was not made on this machine. "
-              + ("`adopt` would make this machine recognize it."
-                 if args.dry_run else "Adopting it here makes this machine recognize it."))
+        made_for = adoption_made_for(project)
+        if made_for is None:
+            # A record that came with the folder. Adopting here is what makes
+            # this machine recognize it.
+            print("This folder carries an adoption record that was not made on this machine. "
+                  + ("`adopt` would make this machine recognize it."
+                     if args.dry_run else "Adopting it here makes this machine recognize it."))
+        elif adoption_copied_from(project) is not None:
+            # A copy of a project that is still adopted where it was. The copy
+            # becomes a project of its own and the original keeps its adoption.
+            print(f"This folder carries the adoption record of `{made_for}`, which is still adopted there. "
+                  + ("`adopt` would give this copy an adoption record of its own."
+                     if args.dry_run else
+                     "Adopting it here gives this copy an adoption record of its own; "
+                     "the original stays adopted."))
+        else:
+            # The project was moved. Adopting here records where it is now.
+            print(f"This folder carries an adoption record that was made for `{made_for}`, "
+                  "which no longer holds the project. "
+                  + ("`adopt` would record this folder as where the project is now."
+                     if args.dry_run else "Adopting it here records this folder as where the project is now."))
     if has_legacy_adoption(project):
         # Adopted by an earlier release: its Ledger is snapshotted and brought
         # up to date by the migration, never as a side effect of adopting.
@@ -1475,15 +1496,15 @@ def main(argv: list[str] | None = None) -> int:
 
     p_reconcile = sub.add_parser(
         "reconcile",
-        help="Reconcile stranded pending-Run sidecars into the Ledger",
+        help="Close the records of pending Runs as `unknown` (for Runs that will never report)",
     )
     p_reconcile.add_argument(
         "--older-than-minutes", type=int, default=0,
-        help="Only reconcile sidecars older than N minutes (default: 0 = all).",
+        help="Only close records of Runs dispatched more than N minutes ago (default: 0 = all).",
     )
     p_reconcile.add_argument(
         "--dry-run", action="store_true",
-        help="Report what would be reconciled without writing to the Ledger.",
+        help="Report which records would be closed without writing to the Ledger.",
     )
     p_reconcile.set_defaults(func=cmd_reconcile)
 

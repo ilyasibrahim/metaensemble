@@ -237,8 +237,8 @@ def _seed_mixed(state_root: Path) -> str:
         reported_outcome="ok", runtime_outcome="completed", verified_state="not_run",
         end_evidence="tool_result", end_exact=1)
     run("unknown", started=now_dt - timedelta(days=3), ended=now_dt - timedelta(minutes=5),
-        runtime_outcome="ended_unobserved", verified_state="not_run", end_evidence="horizon", end_exact=0,
-        failure_reason="no evidence of how the Run ended")
+        runtime_outcome="unknown", verified_state="not_run", end_evidence="horizon", end_exact=0,
+        failure_reason="the record was closed at the retention horizon; nothing showed whether or how the Run ended")
     ledger.close()
 
     pending = state_root / "pending"
@@ -286,6 +286,117 @@ def test_executors_standup_and_stats_say_how_far_runs_were_verified(state_root):
 
     stats = _invoke_module("metaensemble.tools.stats", state_root)[1]
     assert "Of the 2 `ok` Run(s): 1 verified by the quality gate, 1 as reported" in stats
+
+
+# --- What a token figure is, and a report nothing confirmed ----------------
+
+
+def _seed_labelled(state_root: Path) -> str:
+    """Four Runs in the current window, 200 in and 100 out each: a whole-Run
+    figure; a floor on a Run closed after a stop that nothing confirmed; a
+    floor from a result alone, on a failed Run; and an estimate."""
+    state_root.mkdir(parents=True, exist_ok=True)
+    ledger = Ledger(db_path=state_root / "department.db")
+    ledger.initialize(MIGRATION_PATH.read_text())
+    now_dt = datetime.now(timezone.utc)
+    now = now_dt.isoformat()
+    ledger.ensure_role(role_id="backend", version="1.0.0", spec_path="roles/backend.md", model_tier="sonnet")
+    executor_id = str(uuid7())
+    alias = make_alias("be", uuid7())
+    ledger.upsert_executor(Executor(
+        executor_id=executor_id, alias=alias, role_id="backend", parent_executor_id=None,
+        created_ts=now, last_seen_ts=now, status="active",
+    ))
+    ledger.ensure_task(task_id="test-task", task_type="test", status="open")
+    from metaensemble.hooks._common import current_window_id
+
+    def run(outcome: str, minutes_ago: int, **more) -> None:
+        ended = now_dt - timedelta(minutes=minutes_ago)
+        ledger.append_run(Run(
+            run_id=str(uuid7()), executor_id=executor_id, task_id="test-task", model="sonnet",
+            tokens_in=200, tokens_out=100, window_id=current_window_id(),
+            started_ts=(ended - timedelta(minutes=1)).isoformat(), ended_ts=ended.isoformat(),
+            outcome=outcome, **more,
+        ))
+
+    run("ok", 40, reported_outcome="ok", runtime_outcome="completed", verified_state="verified",
+        end_evidence="tool_result", end_exact=1, tokens_source="transcript")
+    run("unknown", 30, reported_outcome="ok", runtime_outcome="ended_unobserved", verified_state="not_run",
+        end_evidence="session_end", end_exact=0, tokens_source="transcript_partial",
+        failure_reason="the session ended; the Run was seen to stop, and nothing confirmed that the stop was its end")
+    run("failed", 20, reported_outcome="failed", runtime_outcome="completed", verified_state="not_run",
+        end_evidence="tool_result", end_exact=1, tokens_source="result_last_request")
+    run("ok", 10, reported_outcome="ok", runtime_outcome="completed", verified_state="verified",
+        end_evidence="tool_result", end_exact=1, tokens_source="estimate")
+    ledger.close()
+    return alias
+
+
+def test_recent_runs_mark_a_floor_an_estimate_and_a_report_nothing_confirmed(state_root):
+    """A figure that is not the whole Run is marked where it is shown, and a
+    Run that was not seen to end is shown with what it claimed, as a claim."""
+    _seed_labelled(state_root)
+    code, out, _ = _invoke_module("metaensemble.tools.ledger", state_root, "recent")
+    assert code == 0
+    rows = [line for line in out.splitlines() if line.startswith("| `")]
+    assert [row.split("|")[5].strip() for row in rows] == [
+        "~ 200 / 100", "≥ 200 / 100", "≥ 200 / 100", "200 / 100",
+    ]
+    assert "| unknown (reported ok) |" in out
+    assert "| unknown |" not in out
+    assert "nothing confirmed that its work ended there" in out
+    assert "`≥`: at least this much" in out
+    assert "`~`: estimated from the length of the text" in out
+
+
+def test_a_table_of_unmarked_figures_carries_no_notes_about_marks(state_root):
+    """Runs recorded before the label existed say nothing about their figures,
+    and are shown as they are."""
+    _seed(state_root, runs=2)
+    out = _invoke_module("metaensemble.tools.ledger", state_root, "recent")[1]
+    assert "≥" not in out and "~" not in out
+    assert "at least this much" not in out and "estimated from" not in out
+    assert "nothing confirmed" not in out
+
+
+def test_a_total_that_holds_floors_says_so_wherever_it_is_shown(state_root):
+    from metaensemble.hooks._common import current_window_id
+
+    alias = _seed_labelled(state_root)
+    caveat = "at least: 2 Run(s) counted at a floor; 1 Run(s) estimated"
+
+    window = _invoke_module("metaensemble.tools.ledger", state_root, "window", current_window_id())[1]
+    assert "- Total: 1,200" in window
+    assert f"- These figures are {caveat}" in window
+
+    limits = _invoke_module("metaensemble.tools.limits", state_root)[1]
+    assert f"| dispatched Runs only; {caveat} |" in limits
+
+    standup = _invoke_module("metaensemble.tools.standup", state_root)[1]
+    assert f"across 4 dispatched Run(s) ({caveat})" in standup
+    assert "`≥` at least this much, a Run was counted at a floor" in standup
+    assert f"`{alias}` — ≥ 1,200 tokens" in standup
+    assert "unknown (reported ok) 1" in standup
+
+    stats = _invoke_module("metaensemble.tools.stats", state_root)[1]
+    assert f"(dispatched Runs only; {caveat})" in stats
+
+    perf = _invoke_module("metaensemble.tools.perf", state_root)[1]
+    assert "- Failed-run waste: 1 run(s), 200 tokens_in + 100 tokens_out (at least: 1 Run(s) counted at a floor)" in perf
+
+    executors = _invoke_module("metaensemble.tools.executors", state_root)[1]
+    assert alias in executors
+
+
+def test_a_total_of_whole_run_figures_carries_no_caveat(state_root):
+    from metaensemble.hooks._common import current_window_id
+
+    alias, _ = _seed(state_root, runs=2)
+    window = _invoke_module("metaensemble.tools.ledger", state_root, "window", current_window_id())[1]
+    assert "These figures are" not in window
+    for module in ("limits", "standup", "stats", "perf"):
+        out = _invoke_module(f"metaensemble.tools.{module}", state_root)[1]
+        assert "at least" not in out and "estimated" not in out, module
 
 
 def test_perf_leaves_out_runs_whose_end_was_not_observed(state_root):

@@ -11,13 +11,16 @@
 --
 -- 2. Eleven additive columns on `runs`:
 --      reported_outcome   what the agent said about its own work
---      runtime_outcome    what the runtime established about the run
+--      runtime_outcome    what the runtime established about the run:
+--                         completed | failed | ended_unobserved | unknown
 --      verified_state     what the quality gate proved
---      end_evidence       which observation closed the Run
---      end_exact          1 when ended_ts is the observed end, 0 when it is
---                         "ended by", an upper bound
---      tokens_source      transcript | transcript_plus_last_request |
---                         result_last_request | estimate
+--      end_evidence       which observation closed the Run. It also says what
+--                         ended_ts is: the observed end, a time the Run had
+--                         ended by, or only when the record was closed
+--      end_exact          1 when ended_ts is the observed end, 0 when it is not
+--      tokens_source      transcript (the whole Run) | transcript_partial |
+--                         result_last_request | estimate (each of these three
+--                         is a floor, not a total)
 --      writer_version     framework version that wrote the row
 --      runtime_version    runtime version that produced the Run
 --      agent_id           the runtime's id for the subagent

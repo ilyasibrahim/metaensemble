@@ -2,10 +2,11 @@
 """SessionEnd hook.
 
 When the session is seen to end, every dispatch it still has pending is over:
-subagents work within a single session. A Run that had been seen to stop keeps
-the report of that stop. Nothing confirmed that the stop was its end, so the
-session's end is recorded as an upper bound on when it ended. A Run that was
-still running is recorded as `interrupted`, with the same upper bound.
+subagents work within a single session. That is all the session's end shows.
+A Run that never tried to stop is recorded as `interrupted`. A Run that had
+been seen to stop keeps the report of that stop and is recorded as `unknown`:
+nothing confirmed that the stop was its end, and the session ending does not.
+Either way the time written is "ended by": the Run ended then or earlier.
 
 A session that is only cleared or switched (`clear`, `resume`) is not taken as
 evidence that its subagents ended, so nothing is written.

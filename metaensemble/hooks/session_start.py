@@ -148,13 +148,15 @@ def _format_summary(
         lines.append(f"- {notice}")
     if reconciled_count:
         lines.append(
-            f"- Recorded {reconciled_count} Run(s) left by earlier sessions, with no word of them inside the horizon"
+            f"- Closed {reconciled_count} Run record(s) left by earlier sessions as `unknown`: "
+            "nothing showed how they ended within the retention horizon"
         )
     if unresolved_count:
         age = f", oldest {format_age(oldest_unresolved.total_seconds())}" if oldest_unresolved else ""
         lines.append(
             f"- Unresolved Runs from earlier sessions: {unresolved_count}{age} "
-            "(not confirmed to have ended; `metaensemble reconcile` records them if you know they are over)"
+            "(not confirmed to have ended; if you know they are over, "
+            "`metaensemble reconcile` closes their records as `unknown`)"
         )
     return "\n".join(lines) + "\n"
 
@@ -204,10 +206,10 @@ def run() -> int:
         # Idempotent: if the migration already ran, this is a no-op.
         ledger.initialize(migration_sql())
 
-        # Look at what earlier sessions left pending. A Run that was seen to
-        # stop is written from that observation. A Run with no evidence is
-        # left pending, because age alone does not say whether it is still
-        # running, until the horizon passes and it is recorded as `unknown`.
+        # Look at what earlier sessions left pending. Another session starting
+        # shows nothing about their Runs, whether or not they were seen to
+        # stop, so they stay pending. Only a record past the retention horizon
+        # is closed here, as `unknown`: age is not evidence that a Run ended.
         reconciled, unresolved = settle_stale(ctx.state_dir, current_session=session_id)
         oldest = None
         now = datetime.now(timezone.utc)

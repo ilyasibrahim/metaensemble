@@ -19,6 +19,7 @@ from metaensemble.hooks._common import (  # noqa: E402
     hooks_log_path,
     migration_sql,
 )
+from metaensemble.lib.continuity import token_caveat_for  # noqa: E402
 from metaensemble.lib.ledger import Ledger  # noqa: E402
 
 
@@ -51,9 +52,10 @@ def _hook_errors_in_window() -> list[dict]:
 def _end_not_observed(run) -> bool:
     """True when the Run's `ended_ts` is not the moment the Run ended.
 
-    A Run whose end was not seen is recorded with "ended by", the moment it
-    was closed, which can be days after the work stopped. Runs recorded by
-    earlier versions carry the same thing as a reconciled stale sidecar.
+    A Run whose end was not seen is recorded with the moment the runtime
+    showed it was over, or the moment its record was closed, which can be
+    days after the work stopped. Runs recorded by earlier versions carry the
+    same thing as a reconciled stale sidecar.
     """
     if getattr(run, "end_exact", None) == 0:
         return True
@@ -129,9 +131,11 @@ def render() -> str:
     if failed_runs:
         waste_in = sum(r.tokens_in for r in failed_runs)
         waste_out = sum(r.tokens_out for r in failed_runs)
+        caveat = token_caveat_for(failed_runs)
         lines.append(
             f"- Failed-run waste: {len(failed_runs)} run(s), "
             f"{waste_in:,} tokens_in + {waste_out:,} tokens_out"
+            + (f" ({caveat})" if caveat else "")
         )
 
     # Cache effectiveness shows whether MetaEnsemble overhead is benefiting
@@ -139,9 +143,11 @@ def render() -> str:
     total_cache_read = sum((r.cache_read_tokens or 0) for r in runs)
     total_cache_create = sum((r.cache_create_tokens or 0) for r in runs)
     if total_cache_read or total_cache_create:
+        caveat = token_caveat_for(runs)
         lines.append(
             f"- Cache: {total_cache_read:,} cache_read, "
             f"{total_cache_create:,} cache_create across {len(runs)} run(s)"
+            + (f" ({caveat})" if caveat else "")
         )
 
     lines.append("")

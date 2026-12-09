@@ -82,6 +82,11 @@ class TranscriptHarvest:
     handback_report: str | None = None
     # The usage block of the last message read: the final request, as recorded.
     last_usage: dict[str, int] | None = None
+    # True when the transcript shows the agent's turn ended: its last message
+    # closed the turn, or the runtime marked the tool call after it as ending
+    # the turn (a hand-back). Then the transcript holds every request of the
+    # turn. False says only that this was not shown.
+    turn_ended: bool = False
 
 
 def _iter_transcript_lines(path: Path) -> Iterable[dict[str, Any]]:
@@ -117,6 +122,23 @@ def _content_blocks(message: dict[str, Any]) -> list[dict[str, Any]]:
     if isinstance(content, str):
         return [{"type": "text", "text": content}]
     return []
+
+
+# The `stop_reason` of a message that closes the agent's turn. Observed on
+# Claude Code 2.1.336. Other reasons a reply can end with (a tool call, a
+# length limit) are followed by more requests, or may be.
+_CLOSES_THE_TURN = "end_turn"
+
+
+def _is_conversation(record: dict[str, Any]) -> bool:
+    """True for a record that is part of the conversation itself.
+
+    The runtime also writes records of other kinds that can carry a `message`
+    (request logs, attachments). A record with no `type` is taken as part of
+    the conversation, as older transcripts have none.
+    """
+    kind = record.get("type")
+    return not isinstance(kind, str) or kind in ("assistant", "user")
 
 
 def _extract_file_path(tool_input: dict[str, Any]) -> str | None:
@@ -327,6 +349,7 @@ def walk_transcript(
     runtime_version: str | None = None
     handback_report: str | None = None
     last_message_key: str | None = None
+    turn_ended = False
 
     records = list(_iter_transcript_lines(path))
     dispatch_indices = _select_dispatch_tool_use_indices(
@@ -383,6 +406,14 @@ def walk_transcript(
                 # The last record of a message carries its final usage.
                 usage_by_message[message_key] = usage
                 last_message_key = message_key
+                if _is_conversation(record):
+                    # A message that closes the turn asks for nothing more.
+                    # Any other, a tool call above all, is followed by more.
+                    turn_ended = msg.get("stop_reason") == _CLOSES_THE_TURN
+        elif role == "user" and in_window and _is_conversation(record):
+            # A tool result the runtime marked as ending the turn ends it.
+            # Anything else said to the agent starts it working again.
+            turn_ended = record.get("toolEndsTurn") is True
 
         if not in_window:
             continue
@@ -466,6 +497,7 @@ def walk_transcript(
         runtime_version=runtime_version,
         handback_report=handback_report,
         last_usage=last_usage,
+        turn_ended=turn_ended,
     )
 
 

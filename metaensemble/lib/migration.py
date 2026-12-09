@@ -38,6 +38,7 @@ from metaensemble.lib.project import (
     read_adoption,
     refuses_adoption,
     remove_adoption,
+    unrecognized_adoption_reason,
     write_adoption,
 )
 
@@ -832,7 +833,7 @@ class StrayState:
     has_ledger: bool
     runs: int | None    # None when there is no Ledger or it cannot be read
     files: int
-    unrecognized: bool = False  # carries an adoption record this machine did not make
+    unrecognized: bool = False  # carries an adoption record that does not count in that folder
 
     @property
     def empty(self) -> bool:
@@ -1253,7 +1254,7 @@ def migrate_project(
         raise MigrationError(f"{findings.refusal}")
     if action == "unrecognized":
         raise MigrationError(
-            f"{project_root} carries an adoption record that was not made on this machine. It is left "
+            f"{project_root} {unrecognized_adoption_reason(project_root)}. It is left "
             "as it is. Run `metaensemble adopt` there if you trust the folder."
         )
     if action == "not-a-project":
@@ -1570,7 +1571,7 @@ def render_findings(findings: Findings) -> str:
             else:
                 held = "holds no Runs"
             if stray.unrecognized:
-                held += "; carries an adoption record this machine did not make"
+                held += "; carries an adoption record that does not count there"
             lines.append(f"    - {stray.path}  ({stray.where}; {held})")
         lines.append("    These are reported only. Nothing in them is changed or removed.")
     if nearby.legacy_projects:
@@ -1589,7 +1590,7 @@ def render_plan(findings: Findings) -> str:
         return f"Nothing to do: {findings.refusal}."
     if action == "unrecognized":
         return (
-            "Nothing to do: this folder carries an adoption record that was not made on this machine, "
+            f"Nothing to do: this folder {unrecognized_adoption_reason(findings.project)}, "
             "so it is not acted on. Run `metaensemble adopt` here if you trust the folder."
         )
     if action == "not-a-project":

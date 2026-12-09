@@ -140,13 +140,15 @@ def test_a_stop_is_stored_and_the_run_is_written_when_no_longer_listed(tmp_path)
     write_pending(state_root, _pending("r1", "T1"))
     _launch(state_root, tmp_path, "T1", "AG1")
 
+    # The order the runtime gives: the turn that launched the agent ends while
+    # it is running, the agent stops, and a later turn end no longer lists it.
+    _end_turn(state_root, tmp_path, listed=["AG1"])
+    assert _runs(state_root) == [], "the runtime still lists the agent as running"
+
     code, _, _ = _stop_agent(state_root, tmp_path, "AG1", "done")
     assert code == 0
     assert _runs(state_root) == [], "a stop attempt is not the end of a Run"
     assert read_pending(state_root, "r1").extra["stop"]["last_message"] == "done"
-
-    _end_turn(state_root, tmp_path, listed=["AG1"])
-    assert _runs(state_root) == [], "the runtime still lists the agent as running"
 
     _end_turn(state_root, tmp_path, listed=[])
     runs = _runs(state_root)

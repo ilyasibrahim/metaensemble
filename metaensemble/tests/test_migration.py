@@ -802,6 +802,125 @@ def test_unadopt_forgets_the_adoption(tmp_path, home):
     assert not is_adopted(project)
 
 
+def _adoptions() -> dict:
+    from metaensemble.lib.project import registry_path
+
+    return json.loads(registry_path().read_text())["adoptions"]
+
+
+def test_a_copy_of_an_adopted_project_is_not_adopted(tmp_path, home, monkeypatch, capsys):
+    """An adoption counts only in the folder it was made in. A copy of the project
+    carries the same record, and that alone does not make the copy adopted."""
+    from metaensemble.lib.project import (
+        adoption_made_for,
+        has_unrecognized_adoption,
+        read_adoption,
+        resolve_project,
+        write_adoption,
+    )
+
+    original = tmp_path / "original"
+    original.mkdir()
+    record = write_adoption(original)
+    copy = tmp_path / "copy"
+    shutil.copytree(original, copy)
+
+    assert is_adopted(original)
+    assert has_unrecognized_adoption(copy) and not is_adopted(copy)
+    assert adoption_made_for(copy) == original.resolve()
+    assert resolve_project(cwd=copy) is None and resolve_project(cwd=original).root == original.resolve()
+
+    monkeypatch.chdir(copy)
+    assert cli.main(["ledger", "recent"]) == 2
+    said = capsys.readouterr().err
+    assert "was made for" in said and "copied or moved" in said and "metaensemble adopt" in said
+
+    with pytest.raises(M.MigrationError, match="was made for"):
+        M.migrate_project(copy)
+
+    # Adopting the copy makes it a project of its own and takes nothing from the original.
+    assert cli.main(["init", "--force"]) == 0
+    assert is_adopted(copy) and is_adopted(original)
+    assert read_adoption(original).adoption_id == record.adoption_id
+    assert read_adoption(copy).adoption_id != record.adoption_id
+    assert _adoptions()[record.adoption_id]["root"] == str(original.resolve())
+    assert _adoptions()[read_adoption(copy).adoption_id]["root"] == str(copy.resolve())
+
+
+def test_a_project_that_was_moved_is_adopted_again_where_it_is(tmp_path, home, monkeypatch, capsys):
+    """Moving or renaming an adopted project leaves it not adopted: the list names the
+    folder it was adopted in. Running `adopt` in the new place records where it is now,
+    and the project keeps its record and everything in it."""
+    from metaensemble.lib.project import adoption_copied_from, has_unrecognized_adoption, read_adoption, write_adoption
+
+    before = tmp_path / "before"
+    before.mkdir()
+    record = write_adoption(before)
+    (before / ".metaensemble" / "state").mkdir()
+    after = tmp_path / "after"
+    before.rename(after)
+
+    assert has_unrecognized_adoption(after) and not is_adopted(after)
+    assert adoption_copied_from(after) is None, "a moved project is not a copy"
+    monkeypatch.chdir(after)
+    assert cli.main(["ledger", "recent"]) == 2
+    assert "was made for" in capsys.readouterr().err
+
+    assert cli.main(["init", "--force"]) == 0
+    assert is_adopted(after)
+    assert read_adoption(after).adoption_id == record.adoption_id, "a moved project keeps its record"
+    assert _adoptions()[record.adoption_id]["root"] == str(after.resolve())
+    assert list(_adoptions()) == [record.adoption_id], "the move left a second entry behind"
+
+
+def test_unadopting_a_copy_leaves_the_original_adopted(tmp_path, home):
+    from metaensemble.lib.project import remove_adoption, write_adoption
+
+    original = tmp_path / "original"
+    original.mkdir()
+    record = write_adoption(original)
+    copy = tmp_path / "copy"
+    (copy / ".metaensemble").mkdir(parents=True)
+    (copy / ".metaensemble" / "adoption.json").write_bytes(
+        (original / ".metaensemble" / "adoption.json").read_bytes())
+
+    assert remove_adoption(copy) is True
+
+    assert not (copy / ".metaensemble" / "adoption.json").exists()
+    assert is_adopted(original) and record.adoption_id in _adoptions()
+
+
+def test_the_adopted_folder_is_recognized_however_its_path_is_spelled(tmp_path, home):
+    """The check is on the folder, not on the text of its path: a link to the adopted
+    folder is that folder, and a path with `..` in it is too."""
+    from metaensemble.lib.project import resolve_project, write_adoption
+
+    project = tmp_path / "proj"
+    (project / "src").mkdir(parents=True)
+    write_adoption(project)
+    link = tmp_path / "link"
+    link.symlink_to(project, target_is_directory=True)
+
+    assert is_adopted(link)
+    assert is_adopted(project / "src" / "..")
+    assert resolve_project(cwd=link / "src").root == project.resolve()
+
+
+def test_a_list_entry_without_a_folder_adopts_nothing(tmp_path, home):
+    """An entry written by hand, or by a build that kept no folder, is not a blanket
+    permission for every folder that carries the record."""
+    from metaensemble.lib.project import registry_path, write_adoption
+
+    project = tmp_path / "proj"
+    project.mkdir()
+    record = write_adoption(project)
+    registry_path().write_text(json.dumps({"schema": 1, "adoptions": {record.adoption_id: {}}}))
+
+    assert not is_adopted(project)
+    write_adoption(project)
+    assert is_adopted(project)
+
+
 # --- Restoring while something else has the Ledger open ---------------------------
 
 
