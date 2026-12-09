@@ -239,12 +239,6 @@ def run() -> int:
         native = load_native_rate_limits()
         report = resolve_window_report(used, capacity, native)
         seven_line = resolve_seven_day(native)
-        # The figure reported is the Ledger's when that is the larger one,
-        # and the Ledger's figure can hold floors and estimates.
-        token_note = (
-            token_caveat_line(ledger_burn.floor_runs, ledger_burn.estimated_runs)
-            if ledger_used and ledger_used >= runtime_used else None
-        )
 
         # Window-scoped: only count tokens already burned in the current
         # 5h bucket. A truly-fresh session reads zero; a resumed session
@@ -261,6 +255,19 @@ def run() -> int:
         since_7d = datetime.now(timezone.utc) - timedelta(days=7)
         recent = ledger.get_recent_runs(limit=200, since=since_24h)
         active = ledger.get_active_executors(since=since_7d, limit=200)
+        # A session that is resumed has Runs of its own already. A Run names
+        # the session that dispatched it.
+        session_me = sum(
+            r.tokens_in + r.tokens_out for r in recent
+            if session_id and r.session_id == session_id and r.window_id == window_id
+        )
+        # A figure from the Ledger can hold floors and estimates. The block
+        # shows one when this session has a share, and when the project's
+        # figure is the Ledger's because that is the larger one.
+        token_note = (
+            token_caveat_line(ledger_burn.floor_runs, ledger_burn.estimated_runs)
+            if session_me > 0 or (ledger_used > 0 and ledger_used >= runtime_used) else None
+        )
 
         summary = _format_summary(
             window_id=window_id,
@@ -271,7 +278,7 @@ def run() -> int:
             seven_line=seven_line,
             native=native,
             session_main_tokens=session_main,
-            session_me_tokens=0,  # Fresh session: no MetaEnsemble runs yet.
+            session_me_tokens=session_me,
             unresolved_count=len(unresolved),
             oldest_unresolved=oldest,
             token_note=token_note,

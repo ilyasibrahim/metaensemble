@@ -54,6 +54,7 @@ Every change in behavior is listed here.
 - **A failed dispatch is recorded as failed,** with the runtime's error, through `PostToolUseFailure`.
 - **`metaensemble reconcile` closes records as `unknown`,** not `interrupted`. A person's word is not evidence of how a Run ended, or that it has. A Run that was seen to stop keeps its report and what it reported.
 - **Each new row says who wrote it:** `writer_version`, `runtime_version`, `agent_id`, `session_id`, `tool_use_id`, `end_evidence`, `end_exact`.
+- **"This session" in a summary means this session.** The summary at the end of a turn counts the Runs this session dispatched, their Executors, and their tokens in the current window. It used to count every Run recorded in the project in the last six hours and every token of the window's dispatched Runs, so a second session in the same project was shown the first one's work as its own. A resumed session is shown its own share when it starts again.
 - **`session summary` and `standup` say "Runs recorded",** show reported and verified successes apart, and list dispatches still pending. `perf` leaves Runs whose end was not observed out of its latency figures.
 
 **What it checks**

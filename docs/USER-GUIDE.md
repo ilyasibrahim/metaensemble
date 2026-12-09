@@ -226,6 +226,8 @@ When you close the session, the Coordinator emits a summary:
   - .metaensemble/reports/implementation/auth-synthesis-20260513.md
 ```
 
+The lines that say "this session" count the Runs this session dispatched, and the MetaEnsemble figure is their tokens in the current window. Another session working in the same project has a summary of its own. The summary finds your Runs among the newest 500 in the project, and says "at least" when the project holds more than that.
+
 If a token figure for one of this window's dispatched Runs is a floor or an estimate, the summary says so on a line of its own, for example `- Tokens of dispatched Runs, this window: at least: 1 Run(s) counted at a floor`. The session-start block carries the same line when the figure it reports is the Ledger's.
 
 That is the full loop. State intent, approve when asked, read Deliverables, close.

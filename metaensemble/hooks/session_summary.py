@@ -51,7 +51,8 @@ from metaensemble.lib.runtime_state import (  # noqa: E402
 )
 
 
-SESSION_LOOKBACK_HOURS = 6  # generous; covers typical session duration
+SESSION_LOOKBACK_HOURS = 6  # how far back "outputs recorded" looks
+RUNS_LOOKED_AT = 500        # the newest Runs read to find the ones this session dispatched
 
 
 def _deliverables_index_recent(within: timedelta, state_dir: Path) -> list[str]:
@@ -259,7 +260,9 @@ def _format_digest(
     session_main_lifetime: int = 0,  # session-lifetime main agent tokens
     gate_notes: list[str] | None = None,
     pending: str | None = None,   # dispatches that are not in the Ledger yet
-    token_note: str | None = None,  # the MetaEnsemble figure holds floors or estimates
+    token_note: str | None = None,  # a figure from the Ledger holds floors or estimates
+    more_than_looked_at: bool = False,  # the project holds more Runs than were read
+    project_figure_from_ledger: bool = False,  # the project's figure is the Ledger's, not the runtime's
 ) -> str:
     # `runs` is None outside an adopted project: the plan-usage lines are
     # user-level telemetry and are shown everywhere; the project lines need a
@@ -283,9 +286,13 @@ def _format_digest(
     # showing when distinct from the window-scoped session total —
     # otherwise the next line carries the same information.
     if report.used_tokens and report.used_tokens != session_total_window:
+        # The figure is the larger of two: what the runtime's own records
+        # hold for the project, and what the Ledger holds for its dispatched
+        # Runs. It is labelled as the one it is.
+        what = "dispatched Runs' input+output" if project_figure_from_ledger else "runtime input+output"
         lines.append(
             f"- All sessions, this project, 5h window: {report.used_tokens:,} tokens "
-            "(runtime input+output, cache excluded)"
+            f"({what}, cache excluded)"
         )
     lines.append(
         f"- This session in 5h window: {session_total_window:,} tokens "
@@ -305,10 +312,13 @@ def _format_digest(
         if report.note:
             lines.append(f"- Note: {report.note}")
         return "\n".join(lines)
-    lines.append(f"- Runs recorded this session: {runs}")
+    # Counted from the newest Runs in the project. When there are more Runs
+    # than were read, some of this session's may be among the rest.
+    at_least = "at least " if more_than_looked_at else ""
+    lines.append(f"- Runs recorded this session: {at_least}{runs}")
     if pending:
         lines.append(f"- Pending: {pending}")
-    lines.append(f"- Executors active this session: {distinct_executors}")
+    lines.append(f"- Executors active this session: {at_least}{distinct_executors}")
     if report.note:
         lines.append(f"- Note: {report.note}")
     if outputs:
@@ -398,31 +408,44 @@ def _run() -> int:
         capacity = effective_capacity_tokens(config)
         report = resolve_window_report(used, capacity, native)
 
-        since = datetime.now(timezone.utc) - timedelta(hours=SESSION_LOOKBACK_HOURS)
-        recent = ledger.get_recent_runs(limit=500, since=since)
-        distinct_executors = len({r.executor_id for r in recent})
+        # The newest Runs in the project. Two things are read from them: what
+        # was produced lately, and what this session dispatched. A Run names
+        # the session that dispatched it, so "this session" means that and
+        # not everything recorded in the project lately.
+        latest = ledger.get_recent_runs(limit=RUNS_LOOKED_AT)
+        since = (datetime.now(timezone.utc) - timedelta(hours=SESSION_LOOKBACK_HOURS)).isoformat()
+        recent = [r for r in latest if r.ended_ts >= since]
+        mine = [r for r in latest if session_id and r.session_id == session_id]
         outputs = _dedupe_preserve_order(
             _deliverables_index_recent(timedelta(hours=SESSION_LOOKBACK_HOURS), ctx.state_dir)
             + _run_outputs_recent(ledger, recent, ctx.root)
         )
-        # MetaEnsemble share is scoped to the current 5h window via the
-        # Ledger query above (ledger_used).
-        session_me_window = ledger_used
+        # This session's share of the current 5-hour window.
+        session_me_window = sum(r.tokens_in + r.tokens_out for r in mine if r.window_id == window_id)
+        # A figure from the Ledger can hold floors and estimates. The summary
+        # shows one when this session has a share, and when the project's
+        # figure is the Ledger's because that is the larger one.
+        shows_a_ledger_figure = session_me_window > 0 or (ledger_used > 0 and ledger_used >= runtime_used)
 
         digest = _format_digest(
             window_id=window_id,
             report=report,
             seven_line=seven_line,
             native=native,
-            runs=len(recent),
-            distinct_executors=distinct_executors,
+            runs=len(mine),
+            distinct_executors=len({r.executor_id for r in mine}),
+            more_than_looked_at=len(latest) >= RUNS_LOOKED_AT,
+            project_figure_from_ledger=ledger_used > runtime_used,
             outputs=outputs,
             session_main_tokens=session_main_window,
             session_me_tokens=session_me_window,
             session_main_lifetime=session_main_lifetime,
             gate_notes=gate_notes,
             pending=pending_line(ctx.state_dir),
-            token_note=token_caveat_line(ledger_burn.floor_runs, ledger_burn.estimated_runs),
+            token_note=(
+                token_caveat_line(ledger_burn.floor_runs, ledger_burn.estimated_runs)
+                if shows_a_ledger_figure else None
+            ),
         )
         emit({"continue": True, "systemMessage": digest})
         ledger.close()

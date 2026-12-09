@@ -1289,6 +1289,56 @@ def test_a_summary_that_shows_a_floor_says_so(tmp_path, isolated_home):
     assert "Tokens of dispatched Runs" not in json.dumps(out)
 
 
+def test_this_session_in_a_summary_means_this_session(tmp_path, isolated_home):
+    """Defect: the summary at the end of a turn counted every Run recorded in the project in the last six
+    hours, and every token of the window's dispatched Runs, as this session's. A second session in the
+    same project was told that the first one's Runs and tokens were its own."""
+    project = adopted_project(tmp_path)
+    pre(project, isolated_home, session="first", tool_use_id="t1")
+    post(project, isolated_home, session="first", tool_use_id="t1", response=completed("a1", "Done."))
+    (row,) = runs(project)
+    assert (row["session_id"], row["tokens_in"] + row["tokens_out"]) == ("first", 357)
+
+    _rc, out, _ = stop(project, isolated_home, session="second", background_tasks=[])
+    said = json.dumps(out)
+    assert "- Runs recorded this session: 0" in said
+    assert "- Executors active this session: 0" in said
+    assert "MetaEnsemble: 0)" in said
+    # The first session's Run is still in the project's figure, and that figure says where it is from.
+    assert "- All sessions, this project, 5h window: 357 tokens (dispatched Runs' input+output, cache excluded)" in said
+
+    _rc, out, _ = stop(project, isolated_home, session="first", background_tasks=[])
+    said = json.dumps(out)
+    assert "- Runs recorded this session: 1" in said
+    assert "- Executors active this session: 1" in said
+    assert "MetaEnsemble: 357)" in said
+
+    # A session that is resumed is told its own share when it starts again, and a new one is told none.
+    def started(session: str, source: str) -> str:
+        _rc, out, _ = run_hook("session_start.py", {"hook_event_name": "SessionStart", "session_id": session,
+                                                    "source": source}, cwd=project, home=isolated_home)
+        return json.dumps(out)
+
+    assert "MetaEnsemble: 357)" in started("first", "resume")
+    assert "MetaEnsemble: 0)" in started("third", "startup")
+
+
+def test_a_summary_that_did_not_read_every_run_says_at_least():
+    """The summary finds this session's Runs among the newest ones in the project. When the project holds
+    more Runs than it read, the count is a floor and is shown as one."""
+    from metaensemble.hooks.session_summary import _format_digest
+    from metaensemble.lib.native_state import resolve_seven_day, resolve_window_report
+
+    shown = dict(window_id="w", report=resolve_window_report(0, 88_000, None), seven_line=resolve_seven_day(None),
+                 native=None, runs=3, distinct_executors=2, outputs=[], session_main_tokens=0, session_me_tokens=0)
+    every_run_read = _format_digest(**shown).splitlines()
+    assert "- Runs recorded this session: 3" in every_run_read
+    assert "- Executors active this session: 2" in every_run_read
+    cut_short = _format_digest(**shown, more_than_looked_at=True).splitlines()
+    assert "- Runs recorded this session: at least 3" in cut_short
+    assert "- Executors active this session: at least 2" in cut_short
+
+
 @pytest.mark.parametrize("closing", ["confirmed", "session_end", "operator", "horizon"])
 def test_a_closed_transcript_is_the_whole_run_only_when_the_run_was_seen_to_end(tmp_path, isolated_home, closing):
     """The agent's transcript ends on a message that closes its turn. That is all the Run has
