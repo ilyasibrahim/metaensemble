@@ -70,7 +70,7 @@ The evaluation harness exists at `evals/` and is documented in
 |---|---|---|
 | Install / uninstall lifecycle | Unit + integration tests; uninstall round-trip and idempotency in CI. | `metaensemble/tests/test_installer.py` |
 | Adoption boundary | The hooks are driven as subprocesses, the way the installed launcher runs them, from the adopted root, a subfolder, a folder that moved out of the project, a folder with a state folder and no adoption record, and a folder that holds its own copy of the package. No project state is written without an adoption record. An adoption record copied into another folder adopts nothing there, a moved project is adopted again where it is, a copy gets a record of its own, a linked git worktree still records into the project it belongs to, and a folder that only claims to be one records nothing. | `metaensemble/tests/test_fit_to_adopt.py`, `test_migration.py` |
-| Run recording on evidence | Foreground and background dispatches, fan-out in one session, a blocked stop, a handed-back report, a session that ends mid-Run, and a Run nobody saw end. A stop that nothing confirmed is followed through every way its record can be closed (the session ending, the horizon, `metaensemble reconcile`), with the runtime listing the agent at the same moment, a second later, six seconds later and not at all: none of them records a completion. The same is checked for a stop that another hook blocked when no later stop is seen, and for an agent the runtime's list never showed. A token total that the dispatch result contradicts must come out as a floor. The Ledger is also given rows that say more than their evidence, and refuses them. Each dispatch is also replayed with its events duplicated, reordered and repeated after the write, and must give the same record. The event order and payload fields the hooks rely on were observed on Claude Code 2.1.334 and 2.1.337. | `metaensemble/tests/test_fit_to_adopt.py`, `test_agentid_lifecycle.py`, `test_reconcile.py` |
+| Run recording on evidence | Foreground and background dispatches, fan-out in one session, a blocked stop, a handed-back report, a session that ends mid-Run, and a Run nobody saw end. A stop that nothing confirmed is followed through every way its record can be closed (the session ending, the horizon, `metaensemble reconcile`), with the runtime listing the agent at the same moment, a second later, six seconds later and not at all: none of them records a completion. The same is checked for a stop that another hook blocked when no later stop is seen, for a stop whose transcript cannot be read, and for an agent the runtime's list never showed. A token total that the dispatch result contradicts must come out as a floor. The Ledger is also given rows that say more than their evidence, and refuses them. Each dispatch is also replayed with its events duplicated, reordered and repeated after the write, and must give the same record. The event order and payload fields the hooks rely on were observed on Claude Code 2.1.334 and 2.1.337. | `metaensemble/tests/test_fit_to_adopt.py`, `test_agentid_lifecycle.py`, `test_reconcile.py` |
 | Snapshot, restore and migration | A snapshot keeps Runs still in the write-ahead log; restore returns every table; a migration is idempotent, resumes after an interruption at each step, puts the snapshot back when it cannot finish, and rolls back to the earlier shape. The round trip was also run against the released 0.3.0 package: after a rollback, 0.3.0 reads and appends to the Ledger. | `metaensemble/tests/test_migration.py` |
 | Continuity | A standing Executor is handed its history at dispatch; a fresh one is not; `relaunch` renders the recorded history. | `metaensemble/tests/test_fit_to_adopt.py`, `test_relaunch.py` |
 | Protocol enforcement (`fanout`/`consensus` N≥2) | Deterministic block in PreToolUse hook; 4 tests. | `metaensemble/tests/test_hooks.py::test_pre_task_rejects_fanout_one` and siblings |
@@ -226,8 +226,13 @@ which evidence (`end_evidence`). Four limits follow.
   does not depend on any clock. The second compares a time the runtime
   wrote with one the hook took: a record the runtime stamped later than
   it was made would read as work after the stop, and the Run would be
-  recorded as `unknown`. Without a transcript of the agent's own,
-  neither sign is available and the list alone decides. Another session starting
+  recorded as `unknown`. A stop is confirmed only on what that
+  transcript shows: when there is no transcript of the agent's own to
+  read, a blocked stop cannot be told from one that was the end, and
+  the stop is not confirmed. The transcript is read at the turn end at
+  which the list no longer shows the agent: a runtime that wrote it
+  later than that would hide work done after a blocked stop. Another
+  session starting
   never closes a Run. So a background Run that is still pending when its
   session is cleared is not confirmed by a session that follows under a
   new id: its record is closed as `unknown`, by `metaensemble reconcile`
@@ -331,7 +336,9 @@ fixtures and baseline cells are present in the run.
   shown, no stop is confirmed, and a
   background Run is written when its session ends, as `unknown` or
   `interrupted`. The same goes for a background launch that names no
-  agent. Without SessionEnd as well, its record is
+  agent. Without a transcript of the agent's own that the hooks can
+  read, no stop is confirmed either, and the Run is written as
+  `unknown`, with its report, when the list no longer shows the agent. Without SessionEnd as well, its record is
   closed as `unknown` at the first session start after the horizon
   (seven days), or when the Principal runs `metaensemble reconcile`. Without `status`
   on an Agent result the result is treated as delivered. Without an id
@@ -365,7 +372,7 @@ fixtures and baseline cells are present in the run.
 | The Principal misreads an uncalibrated model label as authoritative. | This system card and the failure-mode catalog name the limitation. Domain-specific confidence claims require an independently labeled calibration set. |
 | A reported success is read as a verified one. | The two are separate fields. Every command prints `ok (reported)` or `ok (verified)`, and the Coordinator's protocol tells it to relay the difference. |
 | Pending Runs accumulate after a crash. | Session start reports how many are unresolved and how old the oldest is. Their records are closed as `unknown`, keeping the report of their last stop when they had one, at the first session start after the horizon, or at once with `metaensemble reconcile`. A record the Ledger refuses is quarantined under `pending/quarantine/` instead of failing every later hook, and `metaensemble doctor` (`C13`) lists it. |
-| A Run that did complete is recorded as `unknown`. | By design, when nothing confirmed its stop: the session ended first, the runtime sent no list or never showed the agent on it, the agent's own transcript did not end at that stop, or the record was closed by a person or at the horizon. The report and what it reported are kept and shown (`unknown (reported ok)`), and the row says which observation closed it. Recording a completion from a report alone would state something that was not observed. |
+| A Run that did complete is recorded as `unknown`. | By design, when nothing confirmed its stop: the session ended first, the runtime sent no list or never showed the agent on it, the agent's own transcript did not end at that stop or could not be read, or the record was closed by a person or at the horizon. The report and what it reported are kept and shown (`unknown (reported ok)`), and the row says which observation closed it. Recording a completion from a report alone would state something that was not observed. |
 | A token total is read as exact when part of it is a floor. | Each Run's figure says what it is (`tokens_source`). The commands mark a floor with `≥` and an estimate with `~`, and a total that holds either says how many. The summaries at session start and at the end of a turn say so on a line of their own. |
 | A copied or moved project is acted on without the Principal adopting it. | An adoption counts only in the folder the Principal's own list names for it. A copy and a moved project are inert until `metaensemble adopt` is run there, and session start says why. |
 | Python quality runners are absent in the Principal's environment. | An axis whose tool is missing is recorded as `not_run` with the reason, the Run is at best `partial`, and the summary names the axes that did not run. The default install profile `[test]` includes the runners. |

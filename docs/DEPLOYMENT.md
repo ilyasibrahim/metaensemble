@@ -250,7 +250,10 @@ with an entry on that list the hooks cannot read, or for an agent the list
 has never shown, no
 stop is confirmed, and a background Run is recorded when its session ends,
 as `unknown` with its report when it was seen to stop and as `interrupted`
-when it was not; without `SessionEnd` as well, its record is closed as
+when it was not; without a transcript of the agent's own that the hooks can
+read, no stop is confirmed either, and the Run is recorded as `unknown`,
+with its report, once the list no longer shows the agent; without
+`SessionEnd` as well, its record is closed as
 `unknown` at the first session start after seven days, or by
 `metaensemble reconcile`. Where an event does not carry what the hooks read,
 the Run is recorded as `unknown`, never as completed.

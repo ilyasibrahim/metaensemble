@@ -2,10 +2,11 @@
 
 These tests drive `metaensemble.lib.lifecycle` directly. The rules:
 
-- at the end of a turn, a background Run the runtime no longer lists is over,
-  and that confirms its last stop was the end, unless the runtime listed it
-  as running after that stop; one it still lists is left alone; when the
-  runtime could not be asked, nothing is confirmed and background Runs wait;
+- at the end of a turn, a background Run the runtime no longer lists is over.
+  Its last stop is confirmed as the end when the runtime did not list it as
+  running after that stop and the agent's own transcript ends there. One it
+  still lists is left alone. When the runtime could not be asked, nothing is
+  confirmed and background Runs wait;
 - when the session is seen to end, everything it still has pending is over;
 - at the start of another session, nothing of another session's is closed
   until the horizon, whether or not a stop was seen;
@@ -16,6 +17,7 @@ These tests drive `metaensemble.lib.lifecycle` directly. The rules:
 """
 from __future__ import annotations
 
+import itertools
 import json
 import sqlite3
 from datetime import datetime, timedelta, timezone
@@ -40,6 +42,7 @@ from metaensemble.lib.lifecycle import (
     settle_turn,
 )
 from metaensemble.lib.sidecar import PendingRun, iter_pending, pending_dir, write_pending
+from metaensemble.tests.agent_transcripts import ended_transcript
 
 MIGRATION = Path(__file__).resolve().parent.parent / "state" / "migrations" / "001_init.sql"
 
@@ -72,6 +75,24 @@ def state_root(tmp_path: Path) -> Path:
     return state
 
 
+# Where the current test's agent transcripts go, and a number for each one written.
+_TRANSCRIPTS: list[Path] = []
+_NUMBER = itertools.count()
+
+
+@pytest.fixture(autouse=True)
+def _a_folder_for_transcripts(tmp_path: Path):
+    _TRANSCRIPTS[:] = [tmp_path / "agent-transcripts"]
+    yield
+    _TRANSCRIPTS.clear()
+
+
+def _ended(agent: str = "AG1", said: str = "Done.", *, stopped: datetime | None = None) -> str:
+    """The agent's own transcript, ending where it stopped. The runtime names one with every stop,
+    and a stop is confirmed only on what it shows. `stopped`: when the stop was seen (now, if not given)."""
+    return str(ended_transcript(_TRANSCRIPTS[0] / str(next(_NUMBER)), agent, said, stopped=stopped))
+
+
 def _pending(run_id: str = "run-001", *, session: str = "sess-A", started: str | None = None,
              executor: str = "exec-1", **extra) -> PendingRun:
     return PendingRun(
@@ -88,7 +109,9 @@ def _background(run_id: str = "run-001", agent: str = "AG1", *, stop: str | None
     if listed:
         extra["seen_listed"] = True
     if stop is not None:
-        extra["stop"] = {"ts": "2026-05-19T07:30:00+00:00", "last_message": stop, "agent_transcript": None}
+        at = "2026-05-19T07:30:00+00:00"
+        extra["stop"] = {"ts": at, "last_message": stop,
+                         "agent_transcript": _ended(agent, stop, stopped=datetime.fromisoformat(at))}
     return _pending(run_id, **extra, **kw)
 
 
@@ -112,8 +135,9 @@ def _report(state: Path, row: dict) -> str:
 def _stopped(ago: timedelta, said: str = "Done.", **kw) -> PendingRun:
     """A background Run whose stop was seen `ago`."""
     run = _background(**kw)
-    run.extra["stop"] = {"ts": (datetime.now(timezone.utc) - ago).isoformat(), "last_message": said,
-                         "agent_transcript": None}
+    at = datetime.now(timezone.utc) - ago
+    run.extra["stop"] = {"ts": at.isoformat(), "last_message": said,
+                         "agent_transcript": _ended(run.extra["agent_id"], said, stopped=at)}
     return run
 
 
@@ -211,7 +235,7 @@ def test_a_later_stop_that_the_runtime_confirms_is_the_end(state_root):
     write_pending(state_root, _stopped(timedelta(seconds=30), "First attempt."))
     settle_turn([state_root], "sess-A", _listed("AG1"))
     record_stop([state_root], agent_id="AG1", last_message="Second attempt. All tests pass.",
-                agent_transcript=None, session_id="sess-A")
+                agent_transcript=_ended(said="Second attempt. All tests pass."), session_id="sess-A")
     second = iter_pending(state_root)[0].extra["stop"]
     assert "seen_running_after" not in second, "a new stop starts with nothing held against it"
 
@@ -244,12 +268,12 @@ def test_a_stop_notes_whether_the_list_showed_the_agent(state_root):
     """The stop event carries the runtime's list too. An agent on it has been shown by the list, and
     its absence later confirms the stop. An agent that is not on it has not."""
     write_pending(state_root, _background(listed=False))
-    record_stop([state_root], agent_id="AG1", last_message="Done.", agent_transcript=None, session_id="sess-A",
+    record_stop([state_root], agent_id="AG1", last_message="Done.", agent_transcript=_ended(), session_id="sess-A",
                 background_tasks=[{"id": "task-001", "type": "subagent", "status": "running"}])
     assert "seen_listed" not in iter_pending(state_root)[0].extra
     assert settle_turn([state_root], "sess-A", []) == [], "an agent no list ever showed was taken to be gone"
 
-    record_stop([state_root], agent_id="AG1", last_message="Done.", agent_transcript=None, session_id="sess-A",
+    record_stop([state_root], agent_id="AG1", last_message="Done.", agent_transcript=_ended(), session_id="sess-A",
                 background_tasks=_listed("AG1"))
     assert iter_pending(state_root)[0].extra["seen_listed"] is True
     written = settle_turn([state_root], "sess-A", [])
@@ -320,12 +344,45 @@ def test_a_stop_is_confirmed_only_if_the_agents_transcript_ends_there(state_root
         assert row["tokens_source"] == "transcript_partial" and row["end_exact"] == 0
 
 
+NOT_READABLE = ("the stop names no transcript", "the transcript it names is not there",
+                "the transcript holds none of the agent's messages", "the transcript's messages carry no time")
+
+
+@pytest.mark.parametrize("transcript", NOT_READABLE)
+def test_a_stop_whose_transcript_cannot_be_read_confirms_nothing(state_root, tmp_path, transcript):
+    """A stop is confirmed on what the agent's own transcript shows. When that transcript cannot be
+    read, a stop another hook blocked cannot be told from one that was the end, so the stop is not
+    confirmed. The Run is recorded as over, with what it said kept and nothing claimed for it."""
+    stopped = datetime.now(timezone.utc) - timedelta(seconds=30)
+    message = {"role": "assistant", "id": "m1", "stop_reason": "end_turn", "content": [{"type": "text", "text": "Done."}],
+               "usage": {"input_tokens": 10, "output_tokens": 20}}
+    path = tmp_path / "agent-AG1.jsonl"
+    if transcript == "the transcript holds none of the agent's messages":
+        path.write_text(json.dumps({"type": "attachment", "timestamp": stopped.isoformat()}) + "\n")
+    elif transcript == "the transcript's messages carry no time":
+        path.write_text(json.dumps({"type": "assistant", "message": message}) + "\n")
+    named = None if transcript == "the stop names no transcript" else str(path)
+    run = _background()
+    run.extra["stop"] = {"ts": stopped.isoformat(), "last_message": "Done.", "agent_transcript": named}
+    write_pending(state_root, run)
+
+    written = settle_turn([state_root], "sess-A", [])
+
+    assert [w.outcome for w in written] == ["unknown"]
+    row = _rows(state_root)[0]
+    assert (row["runtime_outcome"], row["end_evidence"], row["end_exact"]) == ("ended_unobserved", END_NOT_LISTED, 0)
+    assert row["failure_reason"] == ("the Run's own transcript could not be read to confirm its last observed stop, "
+                                     "and its end was not seen")
+    assert row["reported_outcome"] == "ok" and _report(state_root, row) == "Done."
+    assert row["verified_state"] == "not_run" and row["tokens_source"] != "transcript"
+
+
 def test_a_stop_seen_under_another_session_gives_that_session_nothing_to_confirm(state_root):
     """An agent can stop under a session id other than the one that dispatched it
     (after `/clear`). The stop is stored on its Run. The other session's turn
     ending confirms nothing: it has no pending Run of its own to confirm."""
     write_pending(state_root, _background())                      # dispatched by sess-A
-    record_stop([state_root], agent_id="AG1", last_message="Done.", agent_transcript=None,
+    record_stop([state_root], agent_id="AG1", last_message="Done.", agent_transcript=_ended(),
                 session_id="sess-B")
     assert settle_turn([state_root], "sess-B", []) == []
     assert _rows(state_root) == []

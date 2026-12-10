@@ -23,6 +23,7 @@ from metaensemble.lib.sidecar import (
     read_pending,
     write_pending,
 )
+from metaensemble.tests.agent_transcripts import ended_transcript
 
 HOOKS = Path(__file__).resolve().parent.parent / "hooks"
 MIGRATION = Path(__file__).resolve().parent.parent / "state" / "migrations" / "001_init.sql"
@@ -93,10 +94,13 @@ def _launch(state_root: Path, home: Path, tool_use_id: str, agent_id: str, sessi
 
 
 def _stop_agent(state_root: Path, home: Path, agent_id: str, message: str, session: str = "sess-A"):
-    # The runtime's list still shows a background agent at its own stop.
+    # The runtime's list still shows a background agent at its own stop, and the
+    # stop names the agent's own transcript, which ends with what it said.
+    transcript = ended_transcript(home / "agent-transcripts" / session, agent_id, message)
     return _invoke("subagent_stop.py", {
         "agent_id": agent_id, "session_id": session,
         "last_assistant_message": message, "cwd": str(state_root.parent),
+        "agent_transcript_path": str(transcript),
         "background_tasks": [{"id": agent_id, "type": "subagent", "status": "running"}],
     }, state_root, home)
 

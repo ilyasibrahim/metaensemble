@@ -25,10 +25,11 @@ When each hook writes:
 - SubagentStop: never. A stop is an attempt that another hook may block, so
   it is stored on the pending record and overwritten by a later one.
 - Stop (end of a turn): background Runs the runtime no longer lists, having
-  listed them before. That is what confirms a stop was the end, unless the
-  agent's own transcript shows it carried on after that stop. With no list
-  from the runtime, or for an agent no list has shown, nothing confirms a
-  stop, and the Run waits.
+  listed them before. A stop of such a Run is confirmed as its end when the
+  agent's own transcript, read then, ends at that stop. A transcript that
+  shows the agent carried on, or one that cannot be read, confirms nothing.
+  With no list from the runtime, or for an agent no list has shown, nothing
+  confirms a stop either, and the Run waits.
 - SessionEnd: everything the session still has pending.
 - SessionStart: nothing of another session's, short of the horizon. Another
   session starting says nothing about whether this one's agents still run.
@@ -127,6 +128,9 @@ _LISTED_AFTER_STOP = "the runtime listed the Run as running after its last obser
 REASON_LISTED_AFTER_STOP = f"{_LISTED_AFTER_STOP}, and its end was not seen"
 REASON_CARRIED_ON_AFTER_STOP = (
     "the Run's own transcript shows it at work after its last observed stop, and its end was not seen"
+)
+REASON_UNREADABLE_AFTER_STOP = (
+    "the Run's own transcript could not be read to confirm its last observed stop, and its end was not seen"
 )
 REASON_SESSION_END_AFTER_STOP = f"the session ended; {_STOP_UNCONFIRMED}"
 REASON_SESSION_END_LISTED_AFTER_STOP = f"the session ended; {_LISTED_AFTER_STOP}"
@@ -937,20 +941,22 @@ def _note_listed(state_dir: Path, pending: PendingRun, stop: dict[str, Any] | No
         update_pending(state_dir, pending.run_id, **notes)
 
 
-def _carried_on_after(pending: PendingRun, stop: dict[str, Any], *, session_id: str) -> bool:
-    """True when the agent's own transcript shows it carried on after this stop.
+def _why_not_the_end(pending: PendingRun, stop: dict[str, Any], *, session_id: str) -> str | None:
+    """None when the agent's own transcript shows this stop was where it ended.
+    Otherwise the reason the stop cannot be confirmed.
 
     A stop that another hook blocks is followed, in the agent's transcript, by
     what the hook told it and then by its further messages (observed on
     Claude Code 2.1.337). If no later stop was recorded, the stop on record
     was not the Run's end, and nothing shows how the Run ended.
 
-    Two things show it. The transcript ends with the turn reopened: something
-    was said to the agent after it had finished, and it has not finished
-    since. That holds whatever the clocks say, since the stop on record is
-    the last one seen and so no later than the transcript's last ending. Or
-    the transcript holds work stamped after the stop, which also covers an
-    agent that finished again without that later stop being seen.
+    Two things show that the agent carried on. The transcript ends with the
+    turn reopened: something was said to the agent after it had finished, and
+    it has not finished since. That holds whatever the clocks say, since the
+    stop on record is the last one seen and so no later than the transcript's
+    last ending. Or the transcript holds work stamped after the stop, which
+    also covers an agent that finished again without that later stop being
+    seen.
 
     Both are needed. On Claude Code 2.1.337 the runtime stamps what the hook
     told the agent as soon as that hook answers, which is before this
@@ -958,28 +964,32 @@ def _carried_on_after(pending: PendingRun, stop: dict[str, Any], *, session_id: 
     next request only once every hook of the stop has finished, so whatever
     the agent does next is stamped after that time.
 
-    With no transcript of the agent's own, this shows nothing either way.
+    The stop is confirmed only on what the transcript shows. With no
+    transcript of the agent's own, or one that holds none of its messages or
+    no time for them, neither sign can be looked for, and a stop that another
+    hook blocked cannot be told from one that was the end. Such a stop is not
+    confirmed.
     """
     probe = Evidence(runtime_outcome=RUNTIME_COMPLETED, end_evidence=END_SUBAGENT_STOP, ended_ts=str(stop["ts"]),
                      agent_id=(pending.extra or {}).get("agent_id"), agent_transcript=stop.get("agent_transcript"),
                      session_id=session_id)
     harvest, own = _harvest(pending, probe)
-    if harvest is None or not own:
-        return False
+    if harvest is None or not own or not harvest.message_count:
+        return REASON_UNREADABLE_AFTER_STOP
     if harvest.turn_reopened:
-        return True
+        return REASON_CARRIED_ON_AFTER_STOP
     stopped = _parse_ts(stop.get("ts"))
-    if stopped is None or not harvest.last_activity_ts:
-        return False
-    last = _parse_ts(harvest.last_activity_ts.replace("Z", "+00:00"))
-    return last is not None and last > stopped
+    last = _parse_ts(harvest.last_activity_ts.replace("Z", "+00:00")) if harvest.last_activity_ts else None
+    if stopped is None or last is None:
+        return REASON_UNREADABLE_AFTER_STOP
+    return REASON_CARRIED_ON_AFTER_STOP if last > stopped else None
 
 
 def _evidence_from_stop(pending: PendingRun, *, session_id: str) -> Evidence | None:
-    """Evidence for a background Run whose stop the runtime has confirmed: it
-    was seen to stop, and at a later turn end of its own session the runtime
-    no longer lists it, having never listed it in between, and with nothing
-    in the agent's own transcript after that stop."""
+    """Evidence for a background Run whose stop was confirmed: it was seen to
+    stop, at a later turn end of its own session the runtime no longer lists
+    it, having never listed it in between, and its own transcript, read at
+    that turn end, ends at that stop."""
     stop = _stop_of(pending)
     if stop is None:
         return None
@@ -1122,8 +1132,8 @@ def settle_turn(dirs: Iterable[Path], session_id: str, background_tasks: Any) ->
     record, the record notes that it was listed afterwards. A Run it no longer
     lists, having listed it before, is over. Its last stop is confirmed as its
     end when no such listing followed that stop and the agent's own transcript
-    does not show it at work after it. Otherwise the Run ended without being
-    seen to.
+    ends there: it can be read, and shows no work of the agent after the
+    stop. Otherwise the Run ended without being seen to.
 
     The runtime cannot always be asked: the list is absent, an entry in it
     carries no id the hooks can read, the runtime never said which agent a
@@ -1138,6 +1148,7 @@ def settle_turn(dirs: Iterable[Path], session_id: str, background_tasks: Any) ->
     for state_dir, pending in session_pendings(dirs, session_id):
         extra = pending.extra or {}
         project_root = project_root_of(state_dir, pending)
+        evidence: Evidence | None = None
         if extra.get("background"):
             if listed is None or not extra.get("agent_id"):
                 continue
@@ -1149,14 +1160,15 @@ def settle_turn(dirs: Iterable[Path], session_id: str, background_tasks: Any) ->
                 # No list has shown this agent, so nothing says this runtime's
                 # list would. Its absence from this one shows nothing.
                 continue
-            if (stop is not None and not _listed_after(stop)
-                    and not _carried_on_after(pending, stop, session_id=session_id)):
-                evidence = _evidence_from_stop(pending, session_id=session_id)
-            else:
+            why_not = None
+            if stop is not None and not _listed_after(stop):
+                why_not = _why_not_the_end(pending, stop, session_id=session_id)
+                if why_not is None:
+                    evidence = _evidence_from_stop(pending, session_id=session_id)
+            if evidence is None:
                 evidence = _unobserved(state_dir, pending, session_id=session_id, end_evidence=END_NOT_LISTED,
                                        outcome=OUTCOME_UNKNOWN, reason=REASON_NOT_LISTED,
-                                       after_stop=REASON_CARRIED_ON_AFTER_STOP,
-                                       listed_after_stop=REASON_LISTED_AFTER_STOP)
+                                       after_stop=why_not, listed_after_stop=REASON_LISTED_AFTER_STOP)
         else:
             evidence = _unobserved(state_dir, pending, session_id=session_id, end_evidence=END_TURN_ENDED,
                                    outcome=OUTCOME_UNKNOWN, reason=REASON_TURN_ENDED)

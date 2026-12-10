@@ -25,6 +25,8 @@ from pathlib import Path
 
 import pytest
 
+from metaensemble.tests.agent_transcripts import ended_transcript
+
 ROOT = Path(__file__).resolve().parents[2]
 PY = sys.executable
 
@@ -134,13 +136,18 @@ def pre(project_cwd: Path, home: Path, *, session: str, tool_use_id: str, role: 
 
 
 def post(project_cwd: Path, home: Path, *, session: str, tool_use_id: str, response,
-         role: str = "backend", prompt: str = "Do the work.", tool: str = "Agent", env: dict | None = None):
-    return run_hook("post_task.py", {
+         role: str = "backend", prompt: str = "Do the work.", tool: str = "Agent", env: dict | None = None,
+         transcript: Path | None = None):
+    """The dispatch's result. `transcript`: the session's own transcript, which the event names."""
+    payload = {
         "hook_event_name": "PostToolUse", "tool_name": tool, "session_id": session,
         "tool_use_id": tool_use_id,
         "tool_input": {"subagent_type": role, "prompt": prompt, "description": "work"},
         "tool_response": response,
-    }, cwd=project_cwd, home=home, env=env)
+    }
+    if transcript is not None:
+        payload["transcript_path"] = str(transcript)
+    return run_hook("post_task.py", payload, cwd=project_cwd, home=home, env=env)
 
 
 def completed(agent_id: str, text: str, **extra) -> dict:
@@ -163,9 +170,21 @@ def launched(agent_id: str) -> dict:
             "resolvedModel": "claude-haiku-5-5"}
 
 
+# For `subagent_stop`: write the agent's own transcript, ending where it stopped.
+ITS_OWN = object()
+
+
 def subagent_stop(cwd: Path, home: Path, *, session: str, agent_id: str, last: str | None,
-                  transcript: Path | None = None, stop_hook_active: bool = False,
+                  transcript: Path | None | object = ITS_OWN, stop_hook_active: bool = False,
                   background_tasks: list | None = None, env: dict | None = None):
+    """A stop of the subagent, as the runtime reports it.
+
+    The runtime names the agent's own transcript with every stop. Unless a test passes one, the
+    helper writes one that ends with what the agent said. `transcript=None` is a stop that names
+    no transcript.
+    """
+    if transcript is ITS_OWN:
+        transcript = ended_transcript(home / "agent-transcripts" / session, agent_id, last)
     payload = {"hook_event_name": "SubagentStop", "session_id": session, "agent_id": agent_id,
                "agent_type": "backend", "stop_hook_active": stop_hook_active,
                "last_assistant_message": last}
@@ -512,7 +531,10 @@ def test_foreground_result_with_agent_id_is_recorded(tmp_path, isolated_home):
     first, so the Run was never written."""
     project = adopted_project(tmp_path)
     pre(project, isolated_home, session="s1", tool_use_id="t1")
-    subagent_stop(project, isolated_home, session="s1", agent_id="a1", last="Done.", background_tasks=[])
+    # No transcript of the agent's own here, so the token figure below is the result's own:
+    # its last request, labelled as that.
+    subagent_stop(project, isolated_home, session="s1", agent_id="a1", last="Done.", transcript=None,
+                  background_tasks=[])
     post(project, isolated_home, session="s1", tool_use_id="t1", response=completed("a1", "Done."))
     stop(project, isolated_home, session="s1", background_tasks=[])
 
@@ -562,7 +584,7 @@ def _the_record(project: Path) -> dict:
     record["report"] = report_text(project, rows[0])
     log = project / ".metaensemble" / "hooks" / "log.jsonl"
     record["hook_errors"] = log.read_text() if log.exists() else ""
-    held = project / ".metaensemble" / "state" / "pending" / "unmatched-stops"
+    held = project / ".metaensemble" / "state" / "pending" / "unmatched"
     record["left_behind"] = sorted(p.name for p in pending(project)) + (
         sorted(p.name for p in held.iterdir()) if held.exists() else []
     )
@@ -588,12 +610,20 @@ BACKGROUND_ORDERS = {
 
 def _play(project: Path, home: Path, events: list[str]) -> dict:
     report = "Implemented the change. All tests pass."
+    # The agent's own transcript, where the runtime keeps it: beside the session's. The stop names
+    # it and the result's event leads to it, so whichever is handled first finds the same one. Its
+    # one message is the request the result reports.
+    session_transcript = home / "sessions" / "s1.jsonl"
+    own = own_transcript(session_transcript, "a1", [
+        {"id": "m1", "stop_reason": "end_turn", "usage": completed("a1", report)["usage"]}])
     pre(project, home, session="s1", tool_use_id="t1")
     for event in events:
         if event == "stop":
-            subagent_stop(project, home, session="s1", agent_id="a1", last=report, background_tasks=[running("a1")])
+            subagent_stop(project, home, session="s1", agent_id="a1", last=report, transcript=own,
+                          background_tasks=[running("a1")])
         elif event == "result":
-            post(project, home, session="s1", tool_use_id="t1", response=completed("a1", report))
+            post(project, home, session="s1", tool_use_id="t1", response=completed("a1", report),
+                 transcript=session_transcript)
         elif event == "launch":
             post(project, home, session="s1", tool_use_id="t1", response=launched("a1"))
         elif event == "turn-while-running":
@@ -1006,6 +1036,29 @@ def test_what_the_runtime_adds_after_a_stop_is_not_the_agent_going_on(tmp_path, 
     assert row["tokens_source"] == "transcript" and (row["tokens_in"], row["tokens_out"]) == (200, 400)
 
 
+@pytest.mark.parametrize("transcript", ["named by no one", "named, and not there"])
+def test_a_stop_is_not_confirmed_when_the_agents_transcript_cannot_be_read(tmp_path, isolated_home, transcript):
+    """Defect: with no transcript of the agent's own to read, a stop was confirmed on the runtime's
+    list alone. A stop that another hook blocked cannot then be told from one that was the end.
+    Nothing is claimed for such a Run: it is over, what it said is kept, and its outcome is `unknown`."""
+    project = adopted_project(tmp_path)
+    pre(project, isolated_home, session="s1", tool_use_id="t1")
+    post(project, isolated_home, session="s1", tool_use_id="t1", response=launched("a1"))
+    named = None if transcript == "named by no one" else tmp_path / "gone" / "agent-a1.jsonl"
+    subagent_stop(project, isolated_home, session="s1", agent_id="a1", last="Done. All tests pass.",
+                  transcript=named, background_tasks=[running("a1")])
+
+    stop(project, isolated_home, session="s1", background_tasks=[])
+
+    (row,) = runs(project)
+    assert (row["outcome"], row["runtime_outcome"], row["end_evidence"]) == ("unknown", "ended_unobserved", "not_listed")
+    assert row["reported_outcome"] == "ok" and row["end_exact"] == 0 and row["verified_state"] == "not_run"
+    assert row["failure_reason"] == ("the Run's own transcript could not be read to confirm its last observed stop, "
+                                     "and its end was not seen")
+    assert report_text(project, row).strip() == "Done. All tests pass."
+    assert pending(project) == [] and hook_errors(project) == ""
+
+
 def test_a_stop_seen_under_another_session_gives_that_session_nothing_to_confirm(tmp_path, isolated_home):
     """`/clear` gives the conversation a new session id while its background agents keep running. One
     of them can then stop under the new id. The stop is stored on the Run it belongs to, and the new
@@ -1119,14 +1172,15 @@ def test_a_foreground_handback_report_is_not_replaced_by_the_note(tmp_path, isol
     pre(project, isolated_home, session="s1", tool_use_id="t1")
     if seen_by == "the hand-back hook":
         handback(project, isolated_home, session="s1", agent_id="a1", text=actual)
-        own_transcript(session_transcript, "a1", [])
+        own = own_transcript(session_transcript, "a1", [])
     else:
-        own_transcript(session_transcript, "a1", [
+        own = own_transcript(session_transcript, "a1", [
             {"id": "m1", "usage": {"input_tokens": 5, "output_tokens": 7},
              "content": [{"type": "tool_use", "id": "toolu_hb", "name": "SubagentHandback",
                           "input": {"message": actual}}]},
         ])
-    subagent_stop(project, isolated_home, session="s1", agent_id="a1", last="", background_tasks=[running("a1")])
+    subagent_stop(project, isolated_home, session="s1", agent_id="a1", last="", transcript=own,
+                  background_tasks=[running("a1")])
     run_hook("post_task.py", {
         "hook_event_name": "PostToolUse", "tool_name": "Agent", "session_id": "s1", "tool_use_id": "t1",
         "transcript_path": str(session_transcript),
