@@ -929,6 +929,81 @@ def test_a_stop_that_the_runtime_confirms_later_is_the_end(tmp_path, isolated_ho
     assert row["failure_reason"] is None
 
 
+def _append_after_stop(transcript: Path, records: list[dict], *, seconds: float = 2) -> None:
+    """Add records to an agent's transcript, stamped `seconds` after the stop that was just recorded."""
+    stamp = (datetime.now(timezone.utc) + timedelta(seconds=seconds)).isoformat().replace("+00:00", "Z")
+    with transcript.open("a") as fh:
+        for record in records:
+            fh.write(json.dumps({"timestamp": stamp, "version": "2.1.337", **record}) + "\n")
+
+
+# What the runtime wrote to an agent's transcript after a hook blocked its stop, as observed on
+# Claude Code 2.1.337: what the hook said, as a user record marked `isMeta`, then the agent's
+# next message.
+TOLD_TO_GO_ON = {"type": "user", "isMeta": True, "message": {"role": "user", "content": "Not finished yet."}}
+WENT_ON = {"type": "assistant", "message": {
+    "role": "assistant", "id": "m3", "model": "claude-haiku-5-5", "stop_reason": "tool_use",
+    "usage": {"input_tokens": 100, "output_tokens": 50, "cache_read_input_tokens": 0,
+              "cache_creation_input_tokens": 0},
+    "content": [{"type": "tool_use", "id": "tu-9", "name": "Bash", "input": {"command": "echo second"}}]}}
+
+
+@pytest.mark.parametrize("after", ["told to go on", "told to go on, and went on",
+                                   "told to go on, by a clock that reads earlier than the stop"])
+def test_a_stop_is_not_the_end_when_the_agents_transcript_goes_on_after_it(tmp_path, isolated_home, after):
+    """Defect: a hook blocked the agent's stop and it carried on. No later stop was recorded: the agent
+    was killed, or the event was lost. The session's turn did not end while it worked, so the runtime's
+    list was never seen to show it after that stop. Once the list no longer showed it, the stop on
+    record was taken for its end and the Run was recorded as completed, with what it said at that stop.
+
+    The agent's own transcript says otherwise: it goes on after the stop. The Run is over, and nothing
+    shows how it ended. This does not rest on the two clocks agreeing: a transcript that ends with
+    something said to the agent after it had finished shows it, whatever time that record carries."""
+    project = adopted_project(tmp_path)
+    pre(project, isolated_home, session="s1", tool_use_id="t1")
+    post(project, isolated_home, session="s1", tool_use_id="t1", response=launched("a1"))
+    transcript = own_transcript(tmp_path / "sessions" / "s1.jsonl", "a1", TWO_REQUESTS)
+    subagent_stop(project, isolated_home, session="s1", agent_id="a1", last="Done. All tests pass.",
+                  transcript=transcript, background_tasks=[running("a1")])
+    _append_after_stop(transcript, [TOLD_TO_GO_ON] + ([WENT_ON] if "went on" in after else []),
+                       seconds=-30 if "clock" in after else 2)
+
+    stop(project, isolated_home, session="s1", background_tasks=[])
+
+    (row,) = runs(project)
+    assert (row["outcome"], row["runtime_outcome"]) == ("unknown", "ended_unobserved")
+    assert (row["end_evidence"], row["end_exact"]) == ("not_listed", 0)
+    assert "at work after its last observed stop" in row["failure_reason"]
+    assert row["reported_outcome"] == "ok", "what it said at that stop is kept as what it reported"
+    assert report_text(project, row).strip() == "Done. All tests pass."
+    assert row["tokens_source"] == "transcript_partial" and row["verified_state"] == "not_run"
+
+
+def test_what_the_runtime_adds_after_a_stop_is_not_the_agent_going_on(tmp_path, isolated_home):
+    """Control. After every stop the runtime adds a record of its own to the agent's transcript
+    (observed on Claude Code 2.1.337), and the result of a hand-back is marked as ending the turn.
+    Neither is the agent at work. The stop is confirmed as before."""
+    project = adopted_project(tmp_path)
+    pre(project, isolated_home, session="s1", tool_use_id="t1")
+    post(project, isolated_home, session="s1", tool_use_id="t1", response=launched("a1"))
+    transcript = own_transcript(tmp_path / "sessions" / "s1.jsonl", "a1", TWO_REQUESTS)
+    subagent_stop(project, isolated_home, session="s1", agent_id="a1", last="Done. All tests pass.",
+                  transcript=transcript, background_tasks=[running("a1")])
+    _append_after_stop(transcript, [
+        {"type": "attachment", "attachment": {"type": "note"}},
+        {"type": "attachment", "message": {"role": "user", "content": "a note beside the conversation"}},
+        {"type": "user", "toolEndsTurn": True,
+         "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tu-1", "content": "ok"}]}},
+    ])
+
+    stop(project, isolated_home, session="s1", background_tasks=[])
+
+    (row,) = runs(project)
+    assert (row["outcome"], row["runtime_outcome"], row["end_evidence"]) == ("ok", "completed", "subagent_stop")
+    assert row["end_exact"] == 1 and row["failure_reason"] is None
+    assert row["tokens_source"] == "transcript" and (row["tokens_in"], row["tokens_out"]) == (200, 400)
+
+
 def test_a_stop_seen_under_another_session_gives_that_session_nothing_to_confirm(tmp_path, isolated_home):
     """`/clear` gives the conversation a new session id while its background agents keep running. One
     of them can then stop under the new id. The stop is stored on the Run it belongs to, and the new
@@ -980,6 +1055,35 @@ def test_a_background_launch_that_names_no_agent_waits_for_the_session_to_end(tm
         "interrupted", "ended_unobserved", "session_end")
 
 
+@pytest.mark.parametrize("stopped", [False, True], ids=["still running", "after a stop"])
+def test_an_agent_the_runtimes_list_never_showed_is_not_taken_to_be_gone(tmp_path, isolated_home, stopped):
+    """The runtime's list names the work in flight by an id. For an agent, that id was the agent's id
+    wherever it was observed. Nothing promises it. Were it anything else, every running agent would
+    look absent from every list, and its Run would be closed, or its stop confirmed, while it ran.
+
+    So an agent's absence counts only once a list has shown that agent: at a turn end while it ran, or
+    at its own stop. Until then its Run waits, and the session's end closes it without saying it
+    completed."""
+    project = adopted_project(tmp_path)
+    pre(project, isolated_home, session="s1", tool_use_id="t1")
+    post(project, isolated_home, session="s1", tool_use_id="t1", response=launched("a1"))
+    under_another_id = [{"id": "task-001", "type": "subagent", "status": "running", "agent_type": "backend"}]
+
+    stop(project, isolated_home, session="s1", background_tasks=under_another_id)
+    assert runs(project) == [] and len(pending(project)) == 1, "a running agent was taken to be gone"
+    if stopped:
+        subagent_stop(project, isolated_home, session="s1", agent_id="a1", last="Done.",
+                      background_tasks=under_another_id)
+    stop(project, isolated_home, session="s1", background_tasks=[])
+    assert runs(project) == [] and len(pending(project)) == 1, "an agent no list ever showed was taken to be gone"
+
+    end_session(project, isolated_home, session="s1")
+    (row,) = runs(project)
+    assert (row["runtime_outcome"], row["end_evidence"]) == ("ended_unobserved", "session_end")
+    assert row["outcome"] == ("unknown" if stopped else "interrupted")
+    assert row["reported_outcome"] == ("ok" if stopped else None)
+
+
 def test_a_list_the_hooks_cannot_read_confirms_nothing(tmp_path, isolated_home):
     """The runtime's list shows an agent is gone only if every entry on it can be read. With
     an entry that carries no id, the agent could be on the list unrecognized, and reading its
@@ -987,7 +1091,8 @@ def test_a_list_the_hooks_cannot_read_confirms_nothing(tmp_path, isolated_home):
     project = adopted_project(tmp_path)
     pre(project, isolated_home, session="s", tool_use_id="A")
     post(project, isolated_home, session="s", tool_use_id="A", response=launched("agent-A"))
-    subagent_stop(project, isolated_home, session="s", agent_id="agent-A", last="Done.")
+    subagent_stop(project, isolated_home, session="s", agent_id="agent-A", last="Done.",
+                  background_tasks=[running("agent-A")])
 
     for unreadable in ([{"type": "subagent", "status": "running"}], ["agent-A"], [running("agent-B"), {"id": ""}]):
         stop(project, isolated_home, session="s", background_tasks=unreadable)
@@ -1172,19 +1277,30 @@ def test_a_final_request_recorded_with_a_partial_output_count_is_counted_once(tm
     assert row["tokens_source"] == "transcript_partial"
 
 
-def test_a_complete_transcript_takes_nothing_from_the_result(tmp_path, isolated_home):
-    """When the transcript shows the agent's last message it holds every request, and its total is the
-    Run's whatever the result reports: the last request, the whole total, or something else."""
+def test_a_complete_transcript_is_the_whole_run_unless_the_result_contradicts_it(tmp_path, isolated_home):
+    """When the transcript shows the agent's last message and the result reports that same request, the
+    transcript holds every request and its total is the Run's. Nothing is taken from the result.
+
+    A result that reports other figures contradicts that: its usage is the final request, so the
+    transcript's last message is then not that request, or not all of it. Whatever the result holds
+    (the whole total, one field that is larger, something else), the claim is withdrawn. The figure
+    is what the transcript holds, and it is called a floor. Nothing is added from the result, so a
+    result that reports a total can never be counted on top of the transcript."""
     the_total = {"input_tokens": 200, "output_tokens": 400, "cache_read_input_tokens": 1020,
                  "cache_creation_input_tokens": 1050}
+    one_field_larger = {**LAST_REQUEST, "output_tokens": 201}
     something_else = {"input_tokens": 7, "output_tokens": 9999, "cache_read_input_tokens": 3,
                       "cache_creation_input_tokens": 1}
-    for name, reported in (("last", LAST_REQUEST), ("total", the_total), ("else", something_else)):
+    for name, reported, label in (("last", LAST_REQUEST, "transcript"),
+                                  ("total", the_total, "transcript_partial"),
+                                  ("larger", one_field_larger, "transcript_partial"),
+                                  ("else", something_else, "transcript_partial")):
         row = _foreground_with_transcript(adopted_project(tmp_path, name), isolated_home, tmp_path,
                                           TWO_REQUESTS, reported)
         assert (row["tokens_in"], row["tokens_out"]) == (200, 400), name
         assert (row["cache_read_tokens"], row["cache_create_tokens"]) == (1020, 1050), name
-        assert row["tokens_source"] == "transcript", name
+        assert row["tokens_source"] == label, name
+        assert row["runtime_outcome"] == "completed", name
 
 
 def test_two_requests_with_the_same_counts_are_not_taken_for_one():
@@ -1213,12 +1329,17 @@ def test_two_requests_with_the_same_counts_are_not_taken_for_one():
     assert whole_run_tokens(not_shown_complete, None) == (
         {"tokens_in": 100, "tokens_out": 20, "cache_read": 0, "cache_create": 0}, "transcript_partial")
 
-    # Once the transcript shows the turn ended, it holds every request, and the
-    # same result changes nothing: there is no later request for it to be.
+    # A transcript that shows the turn ended is the whole Run when the result
+    # reports the same request, or reports nothing.
     complete = TranscriptHarvest(input_tokens=100, output_tokens=20, message_count=1,
                                  last_usage=recorded, turn_ended=True)
-    assert whole_run_tokens(complete, reported) == (
-        {"tokens_in": 100, "tokens_out": 20, "cache_read": 0, "cache_create": 0}, "transcript")
+    the_same = {"tokens_in": 100, "tokens_out": 20, "cache_read": 0, "cache_create": 0}
+    assert whole_run_tokens(complete, the_same) == (the_same, "transcript")
+    assert whole_run_tokens(complete, None) == (the_same, "transcript")
+
+    # The result above reports 30 out where the transcript's last message holds
+    # 20. That contradicts the claim, so the figure is a floor again.
+    assert whole_run_tokens(complete, reported) == (the_same, "transcript_partial")
 
 
 def test_a_handed_back_report_ends_the_turn_and_the_transcript_is_complete(tmp_path):
@@ -1246,6 +1367,54 @@ def test_a_handed_back_report_ends_the_turn_and_the_transcript_is_complete(tmp_p
     assert harvest(call, result, not_conversation).turn_ended is True
     assert harvest(call, result, told_to_carry_on).turn_ended is False
     assert harvest(call, result).handback_report == "REPORT: done."
+
+
+def test_the_transcript_says_when_the_agent_was_last_at_work(tmp_path):
+    """The time of the agent's last message, or of the last thing said to it that did not end its
+    turn. Records the runtime keeps beside the conversation, and a result that ends the turn, do
+    not move it."""
+    from metaensemble.lib.transcript import walk_transcript
+
+    usage = {"input_tokens": 2, "output_tokens": 5, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}
+
+    def said(at: str, stop_reason: str = "end_turn") -> dict:
+        return {"type": "assistant", "timestamp": at,
+                "message": {"role": "assistant", "id": f"m-{at}", "stop_reason": stop_reason, "usage": usage,
+                            "content": [{"type": "text", "text": "Done."}]}}
+
+    def told(at: str, **marks) -> dict:
+        return {"type": "user", "timestamp": at, **marks, "message": {"role": "user", "content": "text"}}
+
+    path = tmp_path / "agent.jsonl"
+
+    def last_at_work(*records: dict):
+        path.write_text("\n".join(json.dumps(r) for r in records) + "\n")
+        return walk_transcript(path).last_activity_ts
+
+    def reopened(*records: dict) -> bool:
+        path.write_text("\n".join(json.dumps(r) for r in records) + "\n")
+        return walk_transcript(path).turn_reopened
+
+    first, second, third = "2026-12-09T12:24:19.689Z", "2026-12-09T12:24:19.732Z", "2026-12-09T12:24:21.067Z"
+
+    # The turn is reopened when something follows its ending and it has not ended again.
+    assert reopened(said(first)) is False
+    assert reopened(said(first, "tool_use")) is False, "a turn that never ended was not reopened"
+    assert reopened(said(first), {"type": "attachment", "timestamp": second}) is False
+    assert reopened(said(first), told(second, isMeta=True)) is True
+    assert reopened(said(first), told(second, isMeta=True), said(third, "tool_use")) is True
+    assert reopened(said(first), told(second, isMeta=True), said(third)) is False, "it ended again"
+    assert reopened(said(first, "tool_use"), told(second, toolEndsTurn=True)) is False
+    assert reopened(said(first, "tool_use"), told(second, toolEndsTurn=True), told(third)) is True
+
+    assert last_at_work(said(first)) == first
+    assert last_at_work(said(first), {"type": "attachment", "timestamp": second}) == first
+    assert last_at_work(said(first), {"type": "attachment", "timestamp": second,
+                                      "message": {"role": "user", "content": "a note"}}) == first
+    assert last_at_work(said(first), told(second, toolEndsTurn=True)) == first
+    assert last_at_work(said(first), told(second, isMeta=True)) == second
+    assert last_at_work(said(first), told(second, isMeta=True), said(third, "tool_use")) == third
+    assert last_at_work({"type": "assistant", "message": {"role": "assistant", "id": "m", "usage": usage}}) is None
 
 
 def test_a_run_whose_end_was_not_seen_has_a_floor_for_its_tokens(tmp_path, isolated_home):
@@ -1348,7 +1517,8 @@ def test_a_closed_transcript_is_the_whole_run_only_when_the_run_was_seen_to_end(
     pre(project, isolated_home, session="s1", tool_use_id="t1")
     post(project, isolated_home, session="s1", tool_use_id="t1", response=launched("a1"))
     transcript = own_transcript(tmp_path / "sessions" / "s1.jsonl", "a1", TWO_REQUESTS)
-    subagent_stop(project, isolated_home, session="s1", agent_id="a1", last="Done.", transcript=transcript)
+    subagent_stop(project, isolated_home, session="s1", agent_id="a1", last="Done.", transcript=transcript,
+                  background_tasks=[running("a1")])
 
     if closing == "confirmed":
         stop(project, isolated_home, session="s1", background_tasks=[])
@@ -1434,6 +1604,8 @@ def test_unobserved_end_is_unknown_not_interrupted(tmp_path, isolated_home):
     project = adopted_project(tmp_path)
     pre(project, isolated_home, session="s1", tool_use_id="t1")
     post(project, isolated_home, session="s1", tool_use_id="t1", response=launched("a1"))
+    stop(project, isolated_home, session="s1", background_tasks=[running("a1")])   # listed while it runs
+    assert runs(project) == []
     stop(project, isolated_home, session="s1", background_tasks=[])     # no longer listed, and no stop was seen
 
     rows = runs(project)

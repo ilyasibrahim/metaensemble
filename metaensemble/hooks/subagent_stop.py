@@ -65,6 +65,7 @@ def _run() -> int:
             agent_transcript=payload.get("agent_transcript_path"),
             stop_hook_active=bool(payload.get("stop_hook_active")),
             session_id=session_id,
+            background_tasks=payload.get("background_tasks"),
         )
     except Exception as exc:
         log_error("subagent-stop-failed", str(exc), {"agent_id": agent_id})

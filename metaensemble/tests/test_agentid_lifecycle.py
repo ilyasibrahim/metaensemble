@@ -93,9 +93,11 @@ def _launch(state_root: Path, home: Path, tool_use_id: str, agent_id: str, sessi
 
 
 def _stop_agent(state_root: Path, home: Path, agent_id: str, message: str, session: str = "sess-A"):
+    # The runtime's list still shows a background agent at its own stop.
     return _invoke("subagent_stop.py", {
         "agent_id": agent_id, "session_id": session,
         "last_assistant_message": message, "cwd": str(state_root.parent),
+        "background_tasks": [{"id": agent_id, "type": "subagent", "status": "running"}],
     }, state_root, home)
 
 

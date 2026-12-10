@@ -87,6 +87,15 @@ class TranscriptHarvest:
     # the turn (a hand-back). Then the transcript holds every request of the
     # turn. False says only that this was not shown.
     turn_ended: bool = False
+    # When the agent was last at work, as the transcript shows it: the time of
+    # its last message, or of the last thing said to it that did not end its
+    # turn. None when no such record carries a time.
+    last_activity_ts: str | None = None
+    # True when the transcript shows the agent's turn ended and then goes on
+    # without ending again: something was said to the agent after it had
+    # finished (a hook that blocked its stop does that), and it has not
+    # finished since.
+    turn_reopened: bool = False
 
 
 def _iter_transcript_lines(path: Path) -> Iterable[dict[str, Any]]:
@@ -125,7 +134,7 @@ def _content_blocks(message: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 # The `stop_reason` of a message that closes the agent's turn. Observed on
-# Claude Code 2.1.336. Other reasons a reply can end with (a tool call, a
+# Claude Code 2.1.336 and 2.1.337. Other reasons a reply can end with (a tool call, a
 # length limit) are followed by more requests, or may be.
 _CLOSES_THE_TURN = "end_turn"
 
@@ -139,6 +148,11 @@ def _is_conversation(record: dict[str, Any]) -> bool:
     """
     kind = record.get("type")
     return not isinstance(kind, str) or kind in ("assistant", "user")
+
+
+def _record_time(record: dict[str, Any]) -> str | None:
+    stamp = record.get("timestamp")
+    return stamp if isinstance(stamp, str) and stamp else None
 
 
 def _extract_file_path(tool_input: dict[str, Any]) -> str | None:
@@ -350,6 +364,8 @@ def walk_transcript(
     handback_report: str | None = None
     last_message_key: str | None = None
     turn_ended = False
+    ended_before = False
+    last_activity_ts: str | None = None
 
     records = list(_iter_transcript_lines(path))
     dispatch_indices = _select_dispatch_tool_use_indices(
@@ -409,11 +425,18 @@ def walk_transcript(
                 if _is_conversation(record):
                     # A message that closes the turn asks for nothing more.
                     # Any other, a tool call above all, is followed by more.
+                    ended_before = ended_before or turn_ended
                     turn_ended = msg.get("stop_reason") == _CLOSES_THE_TURN
+            if in_window and _is_conversation(record):
+                last_activity_ts = _record_time(record) or last_activity_ts
         elif role == "user" and in_window and _is_conversation(record):
             # A tool result the runtime marked as ending the turn ends it.
-            # Anything else said to the agent starts it working again.
+            # Anything else said to the agent starts it working again: a tool
+            # result, or what a hook that blocked its stop told it.
+            ended_before = ended_before or turn_ended
             turn_ended = record.get("toolEndsTurn") is True
+            if not turn_ended:
+                last_activity_ts = _record_time(record) or last_activity_ts
 
         if not in_window:
             continue
@@ -498,13 +521,15 @@ def walk_transcript(
         handback_report=handback_report,
         last_usage=last_usage,
         turn_ended=turn_ended,
+        last_activity_ts=last_activity_ts,
+        turn_reopened=ended_before and not turn_ended,
     )
 
 
 def agent_transcript_path(parent_transcript: Path | str | None, agent_id: str | None) -> Path | None:
     """Where the runtime keeps a subagent's own transcript.
 
-    Observed on Claude Code 2.1.334: beside the session's transcript
+    Observed on Claude Code 2.1.334 and 2.1.337: beside the session's transcript
     `<dir>/<session>.jsonl`, at `<dir>/<session>/subagents/agent-<agentId>.jsonl`.
     Returns the path only when the file exists.
     """

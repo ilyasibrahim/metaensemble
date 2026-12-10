@@ -240,12 +240,14 @@ currently exercised.
 **Claude Code hook events.** The lifecycle needs `SessionStart`,
 `PreToolUse`, `PostToolUse`, `SubagentStop`, and `Stop`, and uses
 `PostToolUseFailure`, `SubagentStart`, `SessionEnd` and the `background_tasks`
-list sent with `Stop` when the runtime provides them. Tested on Claude Code
-2.1.334. Support is decided by what an event carries, not by the version
+list sent with `Stop` and `SubagentStop` when the runtime provides them.
+Tested on Claude Code 2.1.337 (the event order and fields were also observed
+on 2.1.334). Support is decided by what an event carries, not by the version
 number, so an untested version behaves the same way. A runtime that lacks an
 event or a field degrades rather than breaks: without `SubagentStart` a
-standing Executor is not handed its history; without `background_tasks`, or
-with an entry on that list the hooks cannot read, no
+standing Executor is not handed its history; without `background_tasks`,
+with an entry on that list the hooks cannot read, or for an agent the list
+has never shown, no
 stop is confirmed, and a background Run is recorded when its session ends,
 as `unknown` with its report when it was seen to stop and as `interrupted`
 when it was not; without `SessionEnd` as well, its record is closed as

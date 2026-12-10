@@ -32,6 +32,7 @@ from metaensemble.lib.lifecycle import (
     END_SESSION_END,
     END_SUBAGENT_STOP,
     END_TURN_ENDED,
+    REASON_CARRIED_ON_AFTER_STOP,
     record_stop,
     settle_by_operator,
     settle_session_end,
@@ -80,8 +81,12 @@ def _pending(run_id: str = "run-001", *, session: str = "sess-A", started: str |
     )
 
 
-def _background(run_id: str = "run-001", agent: str = "AG1", *, stop: str | None = None, **kw) -> PendingRun:
+def _background(run_id: str = "run-001", agent: str = "AG1", *, stop: str | None = None,
+                listed: bool = True, **kw) -> PendingRun:
+    """A background Run. `listed`: the runtime's list has shown its agent, as it does while one runs."""
     extra = {"agent_id": agent, "background": True}
+    if listed:
+        extra["seen_listed"] = True
     if stop is not None:
         extra["stop"] = {"ts": "2026-05-19T07:30:00+00:00", "last_message": stop, "agent_transcript": None}
     return _pending(run_id, **extra, **kw)
@@ -213,6 +218,102 @@ def test_a_later_stop_that_the_runtime_confirms_is_the_end(state_root):
     assert row["end_evidence"] == END_SUBAGENT_STOP and row["end_exact"] == 1
     assert row["ended_ts"] == second["ts"] and row["failure_reason"] is None
     assert _report(state_root, row) == "Second attempt. All tests pass."
+
+
+def test_absence_from_the_list_counts_only_once_the_list_has_shown_the_agent(state_root):
+    """Nothing promises that the runtime's list names an agent by the id the hooks know it by. An
+    agent no list has shown is not taken to be gone because a list does not show it."""
+    write_pending(state_root, _background(listed=False))
+    assert settle_turn([state_root], "sess-A", []) == []
+    assert settle_turn([state_root], "sess-A", [{"id": "task-001", "type": "subagent", "status": "running"}]) == []
+    assert _rows(state_root) == [] and len(iter_pending(state_root)) == 1
+
+    assert settle_turn([state_root], "sess-A", _listed("AG1")) == []          # shown now, and running
+    assert iter_pending(state_root)[0].extra["seen_listed"] is True
+    written = settle_turn([state_root], "sess-A", [])                         # shown before, gone now
+    assert [w.outcome for w in written] == ["unknown"]
+    row = _rows(state_root)[0]
+    assert row["end_evidence"] == END_NOT_LISTED and row["runtime_outcome"] == "ended_unobserved"
+
+
+def test_a_stop_notes_whether_the_list_showed_the_agent(state_root):
+    """The stop event carries the runtime's list too. An agent on it has been shown by the list, and
+    its absence later confirms the stop. An agent that is not on it has not."""
+    write_pending(state_root, _background(listed=False))
+    record_stop([state_root], agent_id="AG1", last_message="Done.", agent_transcript=None, session_id="sess-A",
+                background_tasks=[{"id": "task-001", "type": "subagent", "status": "running"}])
+    assert "seen_listed" not in iter_pending(state_root)[0].extra
+    assert settle_turn([state_root], "sess-A", []) == [], "an agent no list ever showed was taken to be gone"
+
+    record_stop([state_root], agent_id="AG1", last_message="Done.", agent_transcript=None, session_id="sess-A",
+                background_tasks=_listed("AG1"))
+    assert iter_pending(state_root)[0].extra["seen_listed"] is True
+    written = settle_turn([state_root], "sess-A", [])
+    assert [w.outcome for w in written] == ["ok"]
+    row = _rows(state_root)[0]
+    assert row["end_evidence"] == END_SUBAGENT_STOP and row["runtime_outcome"] == "completed"
+
+
+THE_STOP_WAS_THE_END = ("nothing after it", "a note of the runtime's own after it",
+                        "an earlier stop that was blocked, before it")
+THE_AGENT_CARRIED_ON = ("what a hook told it", "what a hook told it, stamped before the stop",
+                        "what a hook told it, then its next message", "a later ending whose stop was not seen")
+
+
+@pytest.mark.parametrize("transcript_holds", THE_STOP_WAS_THE_END + THE_AGENT_CARRIED_ON)
+def test_a_stop_is_confirmed_only_if_the_agents_transcript_ends_there(state_root, tmp_path, transcript_holds):
+    """A stop that another hook blocks is followed, in the agent's own transcript, by what the hook
+    told it and by its further messages. When the list no longer shows the agent and no later stop
+    is on record, such a stop was not the Run's end.
+
+    Two things show that the agent carried on, and either is enough: its transcript ends with
+    something said to it after it had finished (whatever time that record carries), or the transcript
+    holds work stamped after the stop."""
+    stopped = datetime.now(timezone.utc) - timedelta(seconds=30)
+    usage = {"input_tokens": 10, "output_tokens": 20, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}
+
+    def at(seconds: float) -> str:
+        return (stopped + timedelta(seconds=seconds)).isoformat().replace("+00:00", "Z")
+
+    def said(seconds: float, ident: str, stop_reason: str = "end_turn") -> dict:
+        content = ([{"type": "text", "text": "Done."}] if stop_reason == "end_turn" else
+                   [{"type": "tool_use", "id": f"tu-{ident}", "name": "Bash", "input": {"command": "echo more"}}])
+        return {"type": "assistant", "timestamp": at(seconds),
+                "message": {"role": "assistant", "id": ident, "stop_reason": stop_reason, "usage": usage,
+                            "content": content}}
+
+    def told(seconds: float) -> dict:
+        return {"type": "user", "isMeta": True, "timestamp": at(seconds),
+                "message": {"role": "user", "content": "Not finished yet."}}
+
+    finished = said(-0.04, "m1")                 # the message the stop on record came after
+    records = {
+        "nothing after it": [finished],
+        "a note of the runtime's own after it": [finished, {"type": "attachment", "timestamp": at(0.06)}],
+        "an earlier stop that was blocked, before it": [said(-9, "m0"), told(-8.9), finished],
+        "what a hook told it": [finished, told(0.005)],
+        "what a hook told it, stamped before the stop": [finished, told(-0.01)],
+        "what a hook told it, then its next message": [finished, told(0.005), said(1.3, "m2", "tool_use")],
+        "a later ending whose stop was not seen": [finished, told(0.005), said(1.3, "m2")],
+    }[transcript_holds]
+    transcript = tmp_path / "agent-AG1.jsonl"
+    transcript.write_text("\n".join(json.dumps(r) for r in records) + "\n")
+    run = _background()
+    run.extra["stop"] = {"ts": stopped.isoformat(), "last_message": "Done.", "agent_transcript": str(transcript)}
+    write_pending(state_root, run)
+
+    settle_turn([state_root], "sess-A", [])
+
+    row = _rows(state_root)[0]
+    if transcript_holds in THE_STOP_WAS_THE_END:
+        assert (row["outcome"], row["runtime_outcome"], row["end_evidence"]) == ("ok", "completed", END_SUBAGENT_STOP)
+        assert row["tokens_source"] == "transcript" and row["end_exact"] == 1
+    else:
+        assert (row["outcome"], row["runtime_outcome"], row["end_evidence"]) == ("unknown", "ended_unobserved",
+                                                                              END_NOT_LISTED)
+        assert row["failure_reason"] == REASON_CARRIED_ON_AFTER_STOP
+        assert row["reported_outcome"] == "ok" and _report(state_root, row) == "Done."
+        assert row["tokens_source"] == "transcript_partial" and row["end_exact"] == 0
 
 
 def test_a_stop_seen_under_another_session_gives_that_session_nothing_to_confirm(state_root):

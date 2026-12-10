@@ -70,7 +70,7 @@ The evaluation harness exists at `evals/` and is documented in
 |---|---|---|
 | Install / uninstall lifecycle | Unit + integration tests; uninstall round-trip and idempotency in CI. | `metaensemble/tests/test_installer.py` |
 | Adoption boundary | The hooks are driven as subprocesses, the way the installed launcher runs them, from the adopted root, a subfolder, a folder that moved out of the project, a folder with a state folder and no adoption record, and a folder that holds its own copy of the package. No project state is written without an adoption record. An adoption record copied into another folder adopts nothing there, a moved project is adopted again where it is, a copy gets a record of its own, a linked git worktree still records into the project it belongs to, and a folder that only claims to be one records nothing. | `metaensemble/tests/test_fit_to_adopt.py`, `test_migration.py` |
-| Run recording on evidence | Foreground and background dispatches, fan-out in one session, a blocked stop, a handed-back report, a session that ends mid-Run, and a Run nobody saw end. A stop that nothing confirmed is followed through every way its record can be closed (the session ending, the horizon, `metaensemble reconcile`), with the runtime listing the agent at the same moment, a second later, six seconds later and not at all: none of them records a completion. The Ledger is also given rows that say more than their evidence, and refuses them. Each dispatch is also replayed with its events duplicated, reordered and repeated after the write, and must give the same record. The event order and payload fields the hooks rely on were observed on Claude Code 2.1.334. | `metaensemble/tests/test_fit_to_adopt.py`, `test_agentid_lifecycle.py`, `test_reconcile.py` |
+| Run recording on evidence | Foreground and background dispatches, fan-out in one session, a blocked stop, a handed-back report, a session that ends mid-Run, and a Run nobody saw end. A stop that nothing confirmed is followed through every way its record can be closed (the session ending, the horizon, `metaensemble reconcile`), with the runtime listing the agent at the same moment, a second later, six seconds later and not at all: none of them records a completion. The same is checked for a stop that another hook blocked when no later stop is seen, and for an agent the runtime's list never showed. A token total that the dispatch result contradicts must come out as a floor. The Ledger is also given rows that say more than their evidence, and refuses them. Each dispatch is also replayed with its events duplicated, reordered and repeated after the write, and must give the same record. The event order and payload fields the hooks rely on were observed on Claude Code 2.1.334 and 2.1.337. | `metaensemble/tests/test_fit_to_adopt.py`, `test_agentid_lifecycle.py`, `test_reconcile.py` |
 | Snapshot, restore and migration | A snapshot keeps Runs still in the write-ahead log; restore returns every table; a migration is idempotent, resumes after an interruption at each step, puts the snapshot back when it cannot finish, and rolls back to the earlier shape. The round trip was also run against the released 0.3.0 package: after a rollback, 0.3.0 reads and appends to the Ledger. | `metaensemble/tests/test_migration.py` |
 | Continuity | A standing Executor is handed its history at dispatch; a fresh one is not; `relaunch` renders the recorded history. | `metaensemble/tests/test_fit_to_adopt.py`, `test_relaunch.py` |
 | Protocol enforcement (`fanout`/`consensus` N≥2) | Deterministic block in PreToolUse hook; 4 tests. | `metaensemble/tests/test_hooks.py::test_pre_task_rejects_fanout_one` and siblings |
@@ -201,9 +201,13 @@ which evidence (`end_evidence`). Four limits follow.
 - **Confirming that a background agent ended depends on the runtime.**
   A stop is an attempt that another hook can block. What confirms it is
   the `background_tasks` list the runtime sends with the Stop event, on
-  which a finished agent no longer appears. When the runtime does not
-  send that list, no stop is confirmed and a background Run is written
-  when its session ends. A Run closed after a stop that was never
+  which a finished agent no longer appears. The list counts only for an
+  agent it has shown before, at a turn end while the agent ran or at
+  the agent's own stop. Where it was observed, the list names an agent
+  by the agent's id. Nothing promises that, so an agent the list has
+  never shown is not taken to be gone. When the runtime does not send
+  that list, or never shows the agent on it, no stop is confirmed and a
+  background Run is written when its session ends. A Run closed after a stop that was never
   confirmed keeps its report and what it reported, and is recorded as
   `unknown`. It is never said to have completed. This is deliberately
   cautious: some of those Runs did complete, and the record does not say
@@ -211,7 +215,16 @@ which evidence (`end_evidence`). Four limits follow.
   The same holds for a stop that the runtime followed with a listing of
   the agent as running. A list drawn up a moment before the stop cannot
   be told from a stop that was blocked, so that stop is not confirmed,
-  and no margin of seconds is used to decide. Another session starting
+  and no margin of seconds is used to decide. It holds as well for a
+  stop the agent's own transcript shows it carried on from: the
+  transcript ends with something said to the agent after it had
+  finished, or holds work stamped after the stop. That is what a
+  blocked stop leaves behind when no later stop is seen. The first sign
+  does not depend on any clock. The second compares a time the runtime
+  wrote with one the hook took: a record the runtime stamped later than
+  it was made would read as work after the stop, and the Run would be
+  recorded as `unknown`. Without a transcript of the agent's own,
+  neither sign is available and the list alone decides. Another session starting
   never closes a Run. So a background Run that is still pending when its
   session is cleared is not confirmed by a session that follows under a
   new id: its record is closed as `unknown`, by `metaensemble reconcile`
@@ -219,30 +232,41 @@ which evidence (`end_evidence`). Four limits follow.
 - **A token figure is the whole Run only when the transcript shows it
   is.** A Run's figures are read from the subagent's own transcript, once
   per message. The usage a dispatch result carries covers its final
-  request only (documented, and observed on Claude Code 2.1.336: for a
-  Run of three requests it equals the third). It names no request, so it
-  cannot be matched to a message, and two requests can have the same
-  counts. The figure is therefore labelled `transcript`, the whole Run,
-  only when the Run was seen to end and the transcript itself shows the
-  agent's last message.
-  Otherwise it is a floor, and is marked as one wherever it is shown:
-  `transcript_partial` when the transcript stops short of that, and
+  request only (documented, and observed on Claude Code 2.1.336 and
+  2.1.337: for a Run of three requests it equals the third). It names
+  no request, and two requests can have the same counts, so its counts
+  never show that the transcript holds that request. The figure is
+  therefore labelled `transcript`, the whole Run, only when the Run was
+  seen to end, the transcript itself shows the agent's last message,
+  and the result, where it reports usage, reports the same figures as
+  that message. A result that reports other figures shows that the
+  transcript's last message is not the final request, or not all of it.
+  In every other case the figure is a floor, and is marked as one
+  wherever it is shown: `transcript_partial` when the transcript stops
+  short of the last message or the result contradicts it, and
   `result_last_request` when there is no transcript and the final
   request is all that is known. A Run whose end was not seen always has
-  a floor. In the one foreground dispatch where this was looked at (on
-  2.1.336), the transcript already held the last message when the
-  result arrived. One observation does not show how often that holds.
+  a floor. In each foreground dispatch where this was looked at (on
+  2.1.336 and 2.1.337, a handful in all), the transcript already held
+  the last message when the result arrived, and the result's usage
+  equalled that message's. A handful of observations does not show how
+  often that holds.
   On a runtime that writes the transcript later, more Runs will carry
   a floor.
 - **Not everything the design allows for was observed.** The event
   order, the fields, and the transcript layout were observed on Claude
-  Code 2.1.334 in non-interactive (print) mode. A stop that another hook
-  blocks, the `SubagentHandback` event, and a SessionEnd caused by
-  `/clear` or a resume are handled as the runtime's documentation
-  describes them and are covered by tests with payloads of that shape,
-  but were not observed live. Neither was a result that arrives before
-  the transcript holds the agent's last message, nor a runtime listing
-  an agent as running in the moment after its final stop. The documentation says a subagent that
+  Code 2.1.334 and 2.1.337 in non-interactive (print) mode. A stop that
+  another hook blocks was observed on 2.1.337, for a dispatch the
+  session waited on and for a background one: the agent's transcript
+  goes on with what the hook told it, and a second stop follows. The
+  `SubagentHandback` event, and a SessionEnd caused by `/clear` or a
+  resume, are handled as the runtime's documentation describes them and
+  are covered by tests with payloads of that shape, but were not
+  observed live. Neither were interactive mode, an agent that is gone
+  after a blocked stop with no later stop, a result that arrives before
+  the transcript holds the agent's last message, a runtime listing an
+  agent as running in the moment after its final stop, or a list that
+  names an agent by another id than the hooks know. The documentation says a subagent that
   hands its report back returns a short note in its place; the hooks
   take the handed-back report, from the hook event or from the agent's
   own transcript.
@@ -291,13 +315,15 @@ fixtures and baseline cells are present in the run.
   Python 3.10, 3.11, 3.12, 3.13). Windows is not currently exercised.
 - **Runtime**: Requires Claude Code with the PreToolUse, PostToolUse,
   SessionStart, SubagentStop and Stop hook events. Tested on Claude Code
-  2.1.334. Support is decided by what an event carries, not by the
+  2.1.337 (the event order and fields were also observed on 2.1.334).
+  Support is decided by what an event carries, not by the
   version number: on a version that was not tested the hooks behave the
   same way, and a version is never refused or recorded more cautiously
   only because it is new. Where a field or an event is missing the hooks
   do less and never guess. Without SubagentStart a standing Executor is
-  not handed its history. Without the `background_tasks` list, or with
-  an entry on it that carries no id, no stop is confirmed, and a
+  not handed its history. Without the `background_tasks` list, with
+  an entry on it that carries no id, or for an agent the list has never
+  shown, no stop is confirmed, and a
   background Run is written when its session ends, as `unknown` or
   `interrupted`. The same goes for a background launch that names no
   agent. Without SessionEnd as well, its record is
@@ -334,7 +360,7 @@ fixtures and baseline cells are present in the run.
 | The Principal misreads an uncalibrated model label as authoritative. | This system card and the failure-mode catalog name the limitation. Domain-specific confidence claims require an independently labeled calibration set. |
 | A reported success is read as a verified one. | The two are separate fields. Every command prints `ok (reported)` or `ok (verified)`, and the Coordinator's protocol tells it to relay the difference. |
 | Pending Runs accumulate after a crash. | Session start reports how many are unresolved and how old the oldest is. Their records are closed as `unknown`, keeping the report of their last stop when they had one, at the first session start after the horizon, or at once with `metaensemble reconcile`. A record the Ledger refuses is quarantined under `pending/quarantine/` instead of failing every later hook, and `metaensemble doctor` (`C13`) lists it. |
-| A Run that did complete is recorded as `unknown`. | By design, when nothing confirmed its stop: the session ended first, the runtime sent no list, or the record was closed by a person or at the horizon. The report and what it reported are kept and shown (`unknown (reported ok)`), and the row says which observation closed it. Recording a completion from a report alone would state something that was not observed. |
+| A Run that did complete is recorded as `unknown`. | By design, when nothing confirmed its stop: the session ended first, the runtime sent no list or never showed the agent on it, the agent's own transcript did not end at that stop, or the record was closed by a person or at the horizon. The report and what it reported are kept and shown (`unknown (reported ok)`), and the row says which observation closed it. Recording a completion from a report alone would state something that was not observed. |
 | A token total is read as exact when part of it is a floor. | Each Run's figure says what it is (`tokens_source`). The commands mark a floor with `≥` and an estimate with `~`, and a total that holds either says how many. The summaries at session start and at the end of a turn say so on a line of their own. |
 | A copied or moved project is acted on without the Principal adopting it. | An adoption counts only in the folder the Principal's own list names for it. A copy and a moved project are inert until `metaensemble adopt` is run there, and session start says why. |
 | Python quality runners are absent in the Principal's environment. | An axis whose tool is missing is recorded as `not_run` with the reason, the Run is at best `partial`, and the summary names the axes that did not run. The default install profile `[test]` includes the runners. |

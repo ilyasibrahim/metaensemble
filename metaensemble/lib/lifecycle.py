@@ -24,9 +24,11 @@ When each hook writes:
 - PostToolUse of the dispatch, any result but a background launch: now.
 - SubagentStop: never. A stop is an attempt that another hook may block, so
   it is stored on the pending record and overwritten by a later one.
-- Stop (end of a turn): background Runs the runtime no longer lists. That is
-  what confirms a stop was the end. With no list from the runtime, nothing
-  confirms it, and the Run waits.
+- Stop (end of a turn): background Runs the runtime no longer lists, having
+  listed them before. That is what confirms a stop was the end, unless the
+  agent's own transcript shows it carried on after that stop. With no list
+  from the runtime, or for an agent no list has shown, nothing confirms a
+  stop, and the Run waits.
 - SessionEnd: everything the session still has pending.
 - SessionStart: nothing of another session's, short of the horizon. Another
   session starting says nothing about whether this one's agents still run.
@@ -114,7 +116,7 @@ from metaensemble.lib.transcript import (
 REASON_SESSION_END = "the session ended while the Run was still running"
 REASON_BUDGET_EXCEEDED = "budget exceeded before the result arrived"
 REASON_NOT_LISTED = "the runtime no longer lists the Run and no stop was observed"
-REASON_TURN_ENDED = "the turn ended and the dispatch returned no result"
+REASON_TURN_ENDED = "the turn ended and no result of the dispatch had been recorded"
 REASON_HORIZON = "the record was closed at the retention horizon; nothing showed whether or how the Run ended"
 REASON_OPERATOR = "the record was closed by `metaensemble reconcile`; nothing showed whether or how the Run ended"
 
@@ -123,6 +125,9 @@ REASON_OPERATOR = "the record was closed by `metaensemble reconcile`; nothing sh
 _STOP_UNCONFIRMED = "the Run was seen to stop, and nothing confirmed that the stop was its end"
 _LISTED_AFTER_STOP = "the runtime listed the Run as running after its last observed stop"
 REASON_LISTED_AFTER_STOP = f"{_LISTED_AFTER_STOP}, and its end was not seen"
+REASON_CARRIED_ON_AFTER_STOP = (
+    "the Run's own transcript shows it at work after its last observed stop, and its end was not seen"
+)
 REASON_SESSION_END_AFTER_STOP = f"the session ended; {_STOP_UNCONFIRMED}"
 REASON_SESSION_END_LISTED_AFTER_STOP = f"the session ended; {_LISTED_AFTER_STOP}"
 REASON_HORIZON_AFTER_STOP = f"the record was closed at the retention horizon; {_STOP_UNCONFIRMED}"
@@ -396,38 +401,43 @@ def whole_run_tokens(harvest: TranscriptHarvest, last_request: dict[str, int] | 
                      end_seen: bool = True) -> tuple[dict[str, int], str]:
     """A Run's token figures from the agent's own transcript, and what to call them.
 
-    The transcript is counted once per message. When it shows the agent's last
-    message, and the Run was seen to end, every request of the Run is in it
-    and its total is the Run's: nothing is taken from the dispatch result,
-    whatever that reports.
+    The transcript is counted once per message. Its total is the Run's when
+    three things hold: the Run was seen to end, the transcript shows the
+    agent's last message, and the dispatch result, when it reports usage,
+    reports the same figures as that message. Nothing is then taken from the
+    result.
 
     A Run whose end was not seen (`end_seen` false) has a floor whatever its
     transcript shows. A transcript that ends on a closing message is all the
     Run has used so far. Nothing shows it is all the Run will use: the stop
     may have been blocked, and the agent may be about to carry on.
 
+    A result that reports other figures than the transcript's last message
+    contradicts the claim. The result's `usage` describes the final request,
+    so the transcript's last message is then not that request, or not all of
+    it. The figure is a floor: what the transcript holds.
+
     When the transcript does not show the last message, the figure is a floor
-    too and is labelled as one. The
-    result's `usage` describes one request, the final one, and nothing in it
-    says which message that is. Two requests can have the same counts, so the
-    counts cannot settle whether the transcript already holds it. What holds
-    either way: the Run used at least the transcript's total, with the last
-    message's figures raised to the result's where those are higher. That is
-    the whole total if the two are one request, and less than it if they are
-    two.
+    too. Nothing in the result's `usage` says which message it describes, and
+    two requests can have the same counts, so the counts cannot settle whether
+    the transcript already holds it. What holds either way: the Run used at
+    least the transcript's total, with the last message's figures raised to
+    the result's where those are higher. That is the whole total if the two
+    are one request, and less than it if they are two.
     """
     used = {"tokens_in": harvest.input_tokens, "tokens_out": harvest.output_tokens,
             "cache_read": harvest.cache_read_tokens, "cache_create": harvest.cache_create_tokens}
+    last = harvest.last_usage or {}
+    recorded_last = {
+        "tokens_in": int(last.get("input_tokens") or 0),
+        "tokens_out": int(last.get("output_tokens") or 0),
+        "cache_read": int(last.get("cache_read_input_tokens") or 0),
+        "cache_create": int(last.get("cache_creation_input_tokens") or 0),
+    }
     if harvest.turn_ended:
-        return used, (TOKENS_TRANSCRIPT if end_seen else TOKENS_TRANSCRIPT_PARTIAL)
+        agrees = last_request is None or all(last_request[key] == recorded_last[key] for key in used)
+        return used, (TOKENS_TRANSCRIPT if end_seen and agrees else TOKENS_TRANSCRIPT_PARTIAL)
     if last_request is not None:
-        last = harvest.last_usage or {}
-        recorded_last = {
-            "tokens_in": int(last.get("input_tokens") or 0),
-            "tokens_out": int(last.get("output_tokens") or 0),
-            "cache_read": int(last.get("cache_read_input_tokens") or 0),
-            "cache_create": int(last.get("cache_creation_input_tokens") or 0),
-        }
         used = {key: used[key] + max(0, last_request[key] - recorded_last[key]) for key in used}
     return used, TOKENS_TRANSCRIPT_PARTIAL
 
@@ -788,6 +798,8 @@ def bind_agent(state_dir: Path, pending: PendingRun, agent_id: str) -> None:
     for key in ("stop", "report"):
         if key in held and not extra.get(key):
             updates[key] = held[key]
+    if (held.get("stop") or {}).get("listed"):
+        updates["seen_listed"] = True
     update_pending(state_dir, pending.run_id, **updates)
 
 
@@ -846,7 +858,7 @@ def select_report(extra: dict[str, Any], held: dict[str, Any] | None,
 
 def record_stop(dirs: Iterable[Path], *, agent_id: str | None, last_message: str | None,
                 agent_transcript: str | None, stop_hook_active: bool = False,
-                session_id: str = "") -> str | None:
+                session_id: str = "", background_tasks: Any = None) -> str | None:
     """Store a stop attempt on a background Run's pending record.
 
     Nothing is written to the Ledger: another hook may block the stop, and the
@@ -854,12 +866,20 @@ def record_stop(dirs: Iterable[Path], *, agent_id: str | None, last_message: str
     here, in the subagent's own time, so the result is ready when the Run is
     written. Returns the gate's summary to surface, if any.
 
+    `background_tasks` is the runtime's list of work in flight, which the
+    stop event carries too. When it shows this agent, the record notes that
+    (see `settle_turn`).
+
     A stop for an agent no pending Run is tied to yet is held until the Run
     is known (see `bind_agent`).
     """
     dirs = list(dirs)
     observed = {"ts": _now(), "last_message": last_message or "", "agent_transcript": agent_transcript,
                 "stop_hook_active": bool(stop_hook_active)}
+    listed = _agents_listed(background_tasks)
+    on_the_list = bool(agent_id) and listed is not None and str(agent_id) in listed
+    if on_the_list:
+        observed["listed"] = True
     found = find_by_agent(dirs, agent_id)
     if found is None:
         if agent_id and session_id:
@@ -881,7 +901,8 @@ def record_stop(dirs: Iterable[Path], *, agent_id: str | None, last_message: str
     else:
         gate = gate_not_run(f"the Run did not finish with a reported success (outcome: {reported or 'unknown'})")
 
-    update_pending(state_dir, pending.run_id, stop=observed, gate=gate)
+    update_pending(state_dir, pending.run_id, stop=observed, gate=gate,
+                   **({"seen_listed": True} if on_the_list else {}))
     return gate.get("summary")
 
 
@@ -895,24 +916,64 @@ def _listed_after(stop: dict[str, Any]) -> bool:
     return bool(stop.get("seen_running_after"))
 
 
-def _note_listed_after_stop(state_dir: Path, pending: PendingRun, stop: dict[str, Any]) -> None:
-    """The runtime lists the agent as running, and a stop of it is on record.
+def _note_listed(state_dir: Path, pending: PendingRun, stop: dict[str, Any] | None) -> None:
+    """The runtime's list shows the agent at the end of a turn.
 
-    Either the stop did not end the Run, or the list was drawn up a moment
-    before the stop was. Nothing here can tell the two apart, and no margin of
-    seconds is taken to decide it. The record keeps the fact. From then on
-    this stop cannot be confirmed as the Run's end: only a later one can.
+    The record notes that the list has shown this agent: only then does its
+    absence from a later list say anything (see `settle_turn`).
+
+    If a stop of the agent is on record, either that stop did not end the Run,
+    or the list was drawn up a moment before the stop was. Nothing here can
+    tell the two apart, and no margin of seconds is taken to decide it. The
+    record keeps the fact. From then on this stop cannot be confirmed as the
+    Run's end: only a later one can.
     """
-    if _listed_after(stop):
-        return
-    update_pending(state_dir, pending.run_id,
-                   stop={**stop, "seen_running_after": datetime.now(timezone.utc).isoformat()})
+    notes: dict[str, Any] = {}
+    if not (pending.extra or {}).get("seen_listed"):
+        notes["seen_listed"] = True
+    if stop is not None and not _listed_after(stop):
+        notes["stop"] = {**stop, "seen_running_after": datetime.now(timezone.utc).isoformat()}
+    if notes:
+        update_pending(state_dir, pending.run_id, **notes)
+
+
+def _carried_on_after(pending: PendingRun, stop: dict[str, Any], *, session_id: str) -> bool:
+    """True when the agent's own transcript shows it carried on after this stop.
+
+    A stop that another hook blocks is followed, in the agent's transcript, by
+    what the hook told it and then by its further messages (observed on
+    Claude Code 2.1.337). If no later stop was recorded, the stop on record
+    was not the Run's end, and nothing shows how the Run ended.
+
+    Two things show it. The transcript ends with the turn reopened: something
+    was said to the agent after it had finished, and it has not finished
+    since. That holds whatever the clocks say, since the stop on record is
+    the last one seen and so no later than the transcript's last ending. Or
+    the transcript holds work stamped after the stop, which also covers an
+    agent that finished again without that later stop being seen.
+
+    With no transcript of the agent's own, this shows nothing either way.
+    """
+    probe = Evidence(runtime_outcome=RUNTIME_COMPLETED, end_evidence=END_SUBAGENT_STOP, ended_ts=str(stop["ts"]),
+                     agent_id=(pending.extra or {}).get("agent_id"), agent_transcript=stop.get("agent_transcript"),
+                     session_id=session_id)
+    harvest, own = _harvest(pending, probe)
+    if harvest is None or not own:
+        return False
+    if harvest.turn_reopened:
+        return True
+    stopped = _parse_ts(stop.get("ts"))
+    if stopped is None or not harvest.last_activity_ts:
+        return False
+    last = _parse_ts(harvest.last_activity_ts.replace("Z", "+00:00"))
+    return last is not None and last > stopped
 
 
 def _evidence_from_stop(pending: PendingRun, *, session_id: str) -> Evidence | None:
     """Evidence for a background Run whose stop the runtime has confirmed: it
     was seen to stop, and at a later turn end of its own session the runtime
-    no longer lists it, having never listed it in between."""
+    no longer lists it, having never listed it in between, and with nothing
+    in the agent's own transcript after that stop."""
     stop = _stop_of(pending)
     if stop is None:
         return None
@@ -1053,15 +1114,18 @@ def settle_turn(dirs: Iterable[Path], session_id: str, background_tasks: Any) ->
     `background_tasks` is the runtime's own list of what is still in flight.
     A background Run it lists is left pending, and if a stop of that Run is on
     record, the record notes that it was listed afterwards. A Run it no longer
-    lists is over. If its last stop was never followed by such a listing, the
-    stop is confirmed as its end. Otherwise it ended without being seen to.
+    lists, having listed it before, is over. Its last stop is confirmed as its
+    end when no such listing followed that stop and the agent's own transcript
+    does not show it at work after it. Otherwise the Run ended without being
+    seen to.
 
     The runtime cannot always be asked: the list is absent, an entry in it
-    carries no id the hooks can read, or the runtime never said which agent a
-    Run is. The list then cannot show that an agent is gone. A stop alone
+    carries no id the hooks can read, the runtime never said which agent a
+    Run is, or no list has ever shown this agent, so that nothing says the
+    list would. The list then cannot show that the agent is gone. A stop alone
     does not show that a Run ended either, so such Runs wait for the session
-    to end. A dispatch the session waited on that is still pending here never
-    returned a result.
+    to end. For a dispatch the session waited on that is still pending here,
+    no result was recorded.
     """
     listed = _agents_listed(background_tasks)
     written: list[Written] = []
@@ -1073,14 +1137,19 @@ def settle_turn(dirs: Iterable[Path], session_id: str, background_tasks: Any) ->
                 continue
             stop = _stop_of(pending)
             if extra.get("agent_id") in listed:
-                if stop is not None:
-                    _note_listed_after_stop(state_dir, pending, stop)
+                _note_listed(state_dir, pending, stop)
                 continue
-            if stop is not None and not _listed_after(stop):
+            if not extra.get("seen_listed"):
+                # No list has shown this agent, so nothing says this runtime's
+                # list would. Its absence from this one shows nothing.
+                continue
+            if (stop is not None and not _listed_after(stop)
+                    and not _carried_on_after(pending, stop, session_id=session_id)):
                 evidence = _evidence_from_stop(pending, session_id=session_id)
             else:
                 evidence = _unobserved(state_dir, pending, session_id=session_id, end_evidence=END_NOT_LISTED,
                                        outcome=OUTCOME_UNKNOWN, reason=REASON_NOT_LISTED,
+                                       after_stop=REASON_CARRIED_ON_AFTER_STOP,
                                        listed_after_stop=REASON_LISTED_AFTER_STOP)
         else:
             evidence = _unobserved(state_dir, pending, session_id=session_id, end_evidence=END_TURN_ENDED,
