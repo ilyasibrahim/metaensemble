@@ -377,6 +377,49 @@ def test_a_stop_whose_transcript_cannot_be_read_confirms_nothing(state_root, tmp
     assert row["verified_state"] == "not_run" and row["tokens_source"] != "transcript"
 
 
+STOPS_SHORT = ("the transcript stops at a tool call", "the transcript holds only what the agent was asked",
+               "the transcript holds a result that ends the turn and none of the agent's messages")
+
+
+@pytest.mark.parametrize("transcript", STOPS_SHORT)
+def test_a_stop_is_not_confirmed_by_a_transcript_that_stops_short_of_the_agents_last_message(
+        state_root, tmp_path, transcript):
+    """The stop reported the agent's last message. A transcript that does not show the agent finished
+    does not hold that end, so it cannot show what followed it either. The stop is not confirmed."""
+    stopped = datetime.now(timezone.utc) - timedelta(seconds=30)
+
+    def at(seconds: float) -> str:
+        return (stopped + timedelta(seconds=seconds)).isoformat().replace("+00:00", "Z")
+
+    asked = {"type": "user", "timestamp": at(-9), "message": {"role": "user", "content": "Do the work."}}
+    calls = {"type": "assistant", "timestamp": at(-5),
+             "message": {"role": "assistant", "id": "m1", "stop_reason": "tool_use",
+                         "usage": {"input_tokens": 10, "output_tokens": 20},
+                         "content": [{"type": "tool_use", "id": "tu1", "name": "Bash", "input": {"command": "ls"}}]}}
+    ends_the_turn = {"type": "user", "timestamp": at(-1), "toolEndsTurn": True,
+                     "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tu1"}]}}
+    records = {
+        "the transcript stops at a tool call": [asked, calls],
+        "the transcript holds only what the agent was asked": [asked],
+        "the transcript holds a result that ends the turn and none of the agent's messages": [asked, ends_the_turn],
+    }[transcript]
+    path = tmp_path / "agent-AG1.jsonl"
+    path.write_text("\n".join(json.dumps(r) for r in records) + "\n")
+    run = _background()
+    run.extra["stop"] = {"ts": stopped.isoformat(), "last_message": "Done.", "agent_transcript": str(path)}
+    write_pending(state_root, run)
+
+    written = settle_turn([state_root], "sess-A", [])
+
+    assert [w.outcome for w in written] == ["unknown"]
+    row = _rows(state_root)[0]
+    assert (row["runtime_outcome"], row["end_evidence"], row["end_exact"]) == ("ended_unobserved", END_NOT_LISTED, 0)
+    assert row["failure_reason"] == ("the Run's own transcript does not show the agent finished at its last "
+                                     "observed stop, and its end was not seen")
+    assert row["reported_outcome"] == "ok" and _report(state_root, row) == "Done."
+    assert row["verified_state"] == "not_run" and row["tokens_source"] != "transcript"
+
+
 def test_a_stop_seen_under_another_session_gives_that_session_nothing_to_confirm(state_root):
     """An agent can stop under a session id other than the one that dispatched it
     (after `/clear`). The stop is stored on its Run. The other session's turn

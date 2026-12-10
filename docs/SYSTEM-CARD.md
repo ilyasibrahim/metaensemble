@@ -229,7 +229,8 @@ which evidence (`end_evidence`). Four limits follow.
   recorded as `unknown`. A stop is confirmed only on what that
   transcript shows: when there is no transcript of the agent's own to
   read, a blocked stop cannot be told from one that was the end, and
-  the stop is not confirmed. The transcript is read at the turn end at
+  the stop is not confirmed. The same goes for a transcript that stops
+  short of the agent's last message. The transcript is read at the turn end at
   which the list no longer shows the agent: a runtime that wrote it
   later than that would hide work done after a blocked stop. Another
   session starting

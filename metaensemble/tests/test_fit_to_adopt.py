@@ -1059,6 +1059,29 @@ def test_a_stop_is_not_confirmed_when_the_agents_transcript_cannot_be_read(tmp_p
     assert pending(project) == [] and hook_errors(project) == ""
 
 
+def test_a_stop_is_not_confirmed_when_the_agents_transcript_stops_short_of_its_last_message(tmp_path, isolated_home):
+    """Defect: a stop was confirmed on a transcript that showed the agent in the middle of its turn. Such a
+    transcript does not hold the end the stop reported, so it cannot show whether the agent carried on."""
+    project = adopted_project(tmp_path)
+    own = own_transcript(tmp_path / "sessions" / "s1.jsonl", "a1", [
+        {"id": "m1", "stop_reason": "tool_use", "usage": {"input_tokens": 5, "output_tokens": 7},
+         "content": [{"type": "tool_use", "id": "tu1", "name": "Bash", "input": {"command": "ls"}}]}])
+    pre(project, isolated_home, session="s1", tool_use_id="t1")
+    post(project, isolated_home, session="s1", tool_use_id="t1", response=launched("a1"))
+    subagent_stop(project, isolated_home, session="s1", agent_id="a1", last="Done. All tests pass.",
+                  transcript=own, background_tasks=[running("a1")])
+
+    stop(project, isolated_home, session="s1", background_tasks=[])
+
+    (row,) = runs(project)
+    assert (row["outcome"], row["runtime_outcome"], row["end_evidence"]) == ("unknown", "ended_unobserved", "not_listed")
+    assert row["reported_outcome"] == "ok" and row["end_exact"] == 0 and row["verified_state"] == "not_run"
+    assert row["failure_reason"] == ("the Run's own transcript does not show the agent finished at its last "
+                                     "observed stop, and its end was not seen")
+    assert row["tokens_source"] == "transcript_partial" and report_text(project, row).strip() == "Done. All tests pass."
+    assert pending(project) == [] and hook_errors(project) == ""
+
+
 def test_a_stop_seen_under_another_session_gives_that_session_nothing_to_confirm(tmp_path, isolated_home):
     """`/clear` gives the conversation a new session id while its background agents keep running. One
     of them can then stop under the new id. The stop is stored on the Run it belongs to, and the new

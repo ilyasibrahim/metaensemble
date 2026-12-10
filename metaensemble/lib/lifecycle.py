@@ -26,10 +26,12 @@ When each hook writes:
   it is stored on the pending record and overwritten by a later one.
 - Stop (end of a turn): background Runs the runtime no longer lists, having
   listed them before. A stop of such a Run is confirmed as its end when the
-  agent's own transcript, read then, ends at that stop. A transcript that
-  shows the agent carried on, or one that cannot be read, confirms nothing.
-  With no list from the runtime, or for an agent no list has shown, nothing
-  confirms a stop either, and the Run waits.
+  agent's own transcript, read then, ends at that stop: it shows the agent
+  finished, and nothing of its work after the stop. A transcript that shows
+  the agent carried on, one that stops short of its last message, or one
+  that cannot be read, confirms nothing. With no list from the runtime, or
+  for an agent no list has shown, nothing confirms a stop either, and the
+  Run waits.
 - SessionEnd: everything the session still has pending.
 - SessionStart: nothing of another session's, short of the horizon. Another
   session starting says nothing about whether this one's agents still run.
@@ -131,6 +133,9 @@ REASON_CARRIED_ON_AFTER_STOP = (
 )
 REASON_UNREADABLE_AFTER_STOP = (
     "the Run's own transcript could not be read to confirm its last observed stop, and its end was not seen"
+)
+REASON_UNFINISHED_AFTER_STOP = (
+    "the Run's own transcript does not show the agent finished at its last observed stop, and its end was not seen"
 )
 REASON_SESSION_END_AFTER_STOP = f"the session ended; {_STOP_UNCONFIRMED}"
 REASON_SESSION_END_LISTED_AFTER_STOP = f"the session ended; {_LISTED_AFTER_STOP}"
@@ -964,17 +969,20 @@ def _why_not_the_end(pending: PendingRun, stop: dict[str, Any], *, session_id: s
     next request only once every hook of the stop has finished, so whatever
     the agent does next is stamped after that time.
 
-    The stop is confirmed only on what the transcript shows. With no
-    transcript of the agent's own, or one that holds none of its messages or
-    no time for them, neither sign can be looked for, and a stop that another
-    hook blocked cannot be told from one that was the end. Such a stop is not
-    confirmed.
+    The stop is confirmed only on what the transcript shows: that the agent
+    finished (its last message asked for nothing more) and that none of its
+    work follows the stop. With no transcript of the agent's own, or one
+    with no time on its records, neither sign can be looked for, and a stop
+    that another hook blocked cannot be told from one that was the end. A
+    transcript that stops short of the agent's last message does not hold
+    the end the stop reported, so it cannot show what followed it either.
+    Such stops are not confirmed.
     """
     probe = Evidence(runtime_outcome=RUNTIME_COMPLETED, end_evidence=END_SUBAGENT_STOP, ended_ts=str(stop["ts"]),
                      agent_id=(pending.extra or {}).get("agent_id"), agent_transcript=stop.get("agent_transcript"),
                      session_id=session_id)
     harvest, own = _harvest(pending, probe)
-    if harvest is None or not own or not harvest.message_count:
+    if harvest is None or not own:
         return REASON_UNREADABLE_AFTER_STOP
     if harvest.turn_reopened:
         return REASON_CARRIED_ON_AFTER_STOP
@@ -982,7 +990,11 @@ def _why_not_the_end(pending: PendingRun, stop: dict[str, Any], *, session_id: s
     last = _parse_ts(harvest.last_activity_ts.replace("Z", "+00:00")) if harvest.last_activity_ts else None
     if stopped is None or last is None:
         return REASON_UNREADABLE_AFTER_STOP
-    return REASON_CARRIED_ON_AFTER_STOP if last > stopped else None
+    if last > stopped:
+        return REASON_CARRIED_ON_AFTER_STOP
+    if not harvest.turn_ended or not harvest.message_count:
+        return REASON_UNFINISHED_AFTER_STOP
+    return None
 
 
 def _evidence_from_stop(pending: PendingRun, *, session_id: str) -> Evidence | None:
@@ -1132,8 +1144,9 @@ def settle_turn(dirs: Iterable[Path], session_id: str, background_tasks: Any) ->
     record, the record notes that it was listed afterwards. A Run it no longer
     lists, having listed it before, is over. Its last stop is confirmed as its
     end when no such listing followed that stop and the agent's own transcript
-    ends there: it can be read, and shows no work of the agent after the
-    stop. Otherwise the Run ended without being seen to.
+    ends there: it can be read, shows the agent finished, and shows no work
+    of the agent after the stop. Otherwise the Run ended without being seen
+    to.
 
     The runtime cannot always be asked: the list is absent, an entry in it
     carries no id the hooks can read, the runtime never said which agent a
