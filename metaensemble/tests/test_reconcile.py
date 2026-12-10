@@ -129,12 +129,14 @@ GAPS = pytest.mark.parametrize(
 
 
 def test_foreground_run_still_pending_at_turn_end_is_unknown(state_root):
+    """The reason says what was seen: no result was recorded. Whether one was ever sent is not known."""
     write_pending(state_root, _pending())
     written = settle_turn([state_root], "sess-A", [])
     assert [w.outcome for w in written] == ["unknown"]
     row = _rows(state_root)[0]
     assert row["end_evidence"] == END_TURN_ENDED and row["end_exact"] == 0
     assert row["runtime_outcome"] == "ended_unobserved"
+    assert row["failure_reason"] == "the turn ended and no result of the dispatch had been recorded"
     assert iter_pending(state_root) == []
 
 
@@ -164,11 +166,13 @@ def test_background_run_no_longer_listed_is_written_from_its_stop(state_root):
 
 
 def test_background_run_no_longer_listed_without_a_stop_is_unknown(state_root):
+    """The reason says what was seen: the list no longer shows the Run, and no stop of it was observed."""
     write_pending(state_root, _background())
     settle_turn([state_root], "sess-A", [])
     row = _rows(state_root)[0]
     assert row["outcome"] == "unknown" and row["end_evidence"] == END_NOT_LISTED and row["end_exact"] == 0
     assert row["runtime_outcome"] == "ended_unobserved" and ended_ts_is(row["end_evidence"]) == "ended_by"
+    assert row["failure_reason"] == "the runtime no longer lists the Run and no stop was observed"
 
 
 def test_when_the_runtime_cannot_be_asked_a_stop_alone_closes_nothing(state_root):
