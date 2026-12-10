@@ -16,7 +16,7 @@ Three things are kept apart in every row:
 
 `outcome` is the headline and never says more than the evidence: `ok` needs a
 Run that completed and whose report claims success. A Run whose end nobody saw
-is `unknown`. `interrupted` is kept for a Run that never tried to stop and
+is `unknown`. `interrupted` is kept for a Run that was never seen to stop and
 whose session was seen to end.
 
 When each hook writes:
@@ -113,7 +113,7 @@ from metaensemble.lib.transcript import (
     walk_transcript,
 )
 
-REASON_SESSION_END = "the session ended while the Run was still running"
+REASON_SESSION_END = "the session ended and the Run had not been seen to stop"
 REASON_BUDGET_EXCEEDED = "budget exceeded before the result arrived"
 REASON_NOT_LISTED = "the runtime no longer lists the Run and no stop was observed"
 REASON_TURN_ENDED = "the turn ended and no result of the dispatch had been recorded"
@@ -952,6 +952,12 @@ def _carried_on_after(pending: PendingRun, stop: dict[str, Any], *, session_id: 
     the transcript holds work stamped after the stop, which also covers an
     agent that finished again without that later stop being seen.
 
+    Both are needed. On Claude Code 2.1.337 the runtime stamps what the hook
+    told the agent as soon as that hook answers, which is before this
+    framework's own hook has taken the time of the stop. It sends the agent's
+    next request only once every hook of the stop has finished, so whatever
+    the agent does next is stamped after that time.
+
     With no transcript of the agent's own, this shows nothing either way.
     """
     probe = Evidence(runtime_outcome=RUNTIME_COMPLETED, end_evidence=END_SUBAGENT_STOP, ended_ts=str(stop["ts"]),
@@ -1014,8 +1020,8 @@ def _unobserved(state_dir: Path, pending: PendingRun, *, session_id: str, end_ev
                 listed_after_stop: str | None = None) -> Evidence:
     """Evidence for a Run whose record is closed although nobody saw it end.
 
-    `outcome` and `reason` are for a Run that never tried to stop. One that
-    did, and whose stop nothing confirmed, is `unknown` whatever closes the
+    `outcome` and `reason` are for a Run that was never seen to stop. One that
+    was, and whose stop nothing confirmed, is `unknown` whatever closes the
     record: it may have ended at that stop, or run on. The reason is then
     `after_stop`, or `listed_after_stop` when the runtime listed the Run as
     running after that stop. What the agent said at the stop is kept as the
@@ -1164,7 +1170,7 @@ def settle_session_end(dirs: Iterable[Path], session_id: str) -> list[Written]:
     """The session was seen to end. Everything it still has pending is over.
 
     That is all a session's end shows: its Runs are over, by now. A Run that
-    never tried to stop is recorded as interrupted. A Run that was seen to
+    was never seen to stop is recorded as interrupted. A Run that was seen to
     stop keeps the report of that stop and is recorded as `unknown`: the
     session ending does not show the stop was the Run's end, or that it
     completed. No gate runs here.

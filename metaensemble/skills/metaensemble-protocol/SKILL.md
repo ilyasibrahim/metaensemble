@@ -105,7 +105,7 @@ A standing Executor is also handed a short history of its own Runs when it start
 Say what the Ledger says, no more.
 
 - `ok (verified)`: every enabled check ran and passed. `ok (reported)`: the Executor said it succeeded and no check backed it. Tell the Principal which, and never present a reported success as verified.
-- `unknown`: nothing showed how the Run ended, or that it has. `unknown (reported ok)`: the agent said it had finished and nothing confirmed that its work ended there. Say that the claim is unconfirmed, and read the report before relying on it. `interrupted`: the session ended and the Run had never tried to stop. None of these says the work failed; read the report or the files before concluding.
+- `unknown`: nothing showed how the Run ended, or that it has. `unknown (reported ok)`: the agent said it had finished and nothing confirmed that its work ended there. Say that the claim is unconfirmed, and read the report before relying on it. `interrupted`: the session ended and the Run had never been seen to stop. None of these says the work failed; read the report or the files before concluding.
 - A token figure marked `≥` is a floor: the Run used at least that much. One marked `~` is an estimate. Relay the mark with the figure, and never present a total that holds either as exact.
 - A dispatch that is still running, or whose end has not been observed, is pending and not in the Ledger yet. `/ledger recent` and `/standup` say how many.
 - The hooks act only in an adopted project. If a command answers that the folder is not adopted, or was adopted by an earlier version, relay that and the command it names (`metaensemble adopt` or `metaensemble migrate`). Do not work around it.

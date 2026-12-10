@@ -949,7 +949,7 @@ WENT_ON = {"type": "assistant", "message": {
 
 
 @pytest.mark.parametrize("after", ["told to go on", "told to go on, and went on",
-                                   "told to go on, by a clock that reads earlier than the stop"])
+                                   "told to go on, stamped before the stop was recorded"])
 def test_a_stop_is_not_the_end_when_the_agents_transcript_goes_on_after_it(tmp_path, isolated_home, after):
     """Defect: a hook blocked the agent's stop and it carried on. No later stop was recorded: the agent
     was killed, or the event was lost. The session's turn did not end while it worked, so the runtime's
@@ -958,7 +958,9 @@ def test_a_stop_is_not_the_end_when_the_agents_transcript_goes_on_after_it(tmp_p
 
     The agent's own transcript says otherwise: it goes on after the stop. The Run is over, and nothing
     shows how it ended. This does not rest on the two clocks agreeing: a transcript that ends with
-    something said to the agent after it had finished shows it, whatever time that record carries."""
+    something said to the agent after it had finished shows it, whatever time that record carries.
+    On Claude Code 2.1.337 that record is in fact stamped before this framework's hook has taken
+    the time of the stop."""
     project = adopted_project(tmp_path)
     pre(project, isolated_home, session="s1", tool_use_id="t1")
     post(project, isolated_home, session="s1", tool_use_id="t1", response=launched("a1"))
@@ -966,7 +968,7 @@ def test_a_stop_is_not_the_end_when_the_agents_transcript_goes_on_after_it(tmp_p
     subagent_stop(project, isolated_home, session="s1", agent_id="a1", last="Done. All tests pass.",
                   transcript=transcript, background_tasks=[running("a1")])
     _append_after_stop(transcript, [TOLD_TO_GO_ON] + ([WENT_ON] if "went on" in after else []),
-                       seconds=-30 if "clock" in after else 2)
+                       seconds=-30 if "stamped before" in after else 2)
 
     stop(project, isolated_home, session="s1", background_tasks=[])
 
@@ -1063,7 +1065,9 @@ def test_an_agent_the_runtimes_list_never_showed_is_not_taken_to_be_gone(tmp_pat
 
     So an agent's absence counts only once a list has shown that agent: at a turn end while it ran, or
     at its own stop. Until then its Run waits, and the session's end closes it without saying it
-    completed."""
+    completed. The same happens to an agent its session stops before any turn has ended: no stop
+    event follows (observed on Claude Code 2.1.337), and all that is known is that the session ended
+    with no stop of the Run seen."""
     project = adopted_project(tmp_path)
     pre(project, isolated_home, session="s1", tool_use_id="t1")
     post(project, isolated_home, session="s1", tool_use_id="t1", response=launched("a1"))
@@ -1082,6 +1086,8 @@ def test_an_agent_the_runtimes_list_never_showed_is_not_taken_to_be_gone(tmp_pat
     assert (row["runtime_outcome"], row["end_evidence"]) == ("ended_unobserved", "session_end")
     assert row["outcome"] == ("unknown" if stopped else "interrupted")
     assert row["reported_outcome"] == ("ok" if stopped else None)
+    if not stopped:
+        assert row["failure_reason"] == "the session ended and the Run had not been seen to stop"
 
 
 def test_a_list_the_hooks_cannot_read_confirms_nothing(tmp_path, isolated_home):

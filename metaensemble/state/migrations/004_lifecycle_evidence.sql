@@ -6,8 +6,8 @@
 -- documents the change; it holds no statements.
 --
 -- 1. `runs.outcome` admits one more value, `unknown`: the Run is over and
---    nothing observed says how it ended. `interrupted` is kept for a Run whose
---    session was seen to end while it was still running.
+--    nothing observed says how it ended. `interrupted` is kept for a Run that
+--    had not been seen to stop when its session was seen to end.
 --
 -- 2. Eleven additive columns on `runs`:
 --      reported_outcome   what the agent said about its own work

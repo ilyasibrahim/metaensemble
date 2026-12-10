@@ -207,7 +207,10 @@ which evidence (`end_evidence`). Four limits follow.
   by the agent's id. Nothing promises that, so an agent the list has
   never shown is not taken to be gone. When the runtime does not send
   that list, or never shows the agent on it, no stop is confirmed and a
-  background Run is written when its session ends. A Run closed after a stop that was never
+  background Run is written when its session ends. That includes an
+  agent its session stops before any turn has ended: no stop event
+  follows, and its Run is recorded at the session's end, as
+  `interrupted`. A Run closed after a stop that was never
   confirmed keeps its report and what it reported, and is recorded as
   `unknown`. It is never said to have completed. This is deliberately
   cautious: some of those Runs did complete, and the record does not say
@@ -258,12 +261,14 @@ which evidence (`end_evidence`). Four limits follow.
   Code 2.1.334 and 2.1.337 in non-interactive (print) mode. A stop that
   another hook blocks was observed on 2.1.337, for a dispatch the
   session waited on and for a background one: the agent's transcript
-  goes on with what the hook told it, and a second stop follows. The
+  goes on with what the hook told it, and a second stop follows. So was
+  a background agent that its session stops while it works (the
+  TaskStop tool), with and without a blocked stop before: no stop event
+  follows, and the list no longer shows the agent. The
   `SubagentHandback` event, and a SessionEnd caused by `/clear` or a
   resume, are handled as the runtime's documentation describes them and
   are covered by tests with payloads of that shape, but were not
-  observed live. Neither were interactive mode, an agent that is gone
-  after a blocked stop with no later stop, a result that arrives before
+  observed live. Neither were interactive mode, a result that arrives before
   the transcript holds the agent's last message, a runtime listing an
   agent as running in the moment after its final stop, or a list that
   names an agent by another id than the hooks know. The documentation says a subagent that

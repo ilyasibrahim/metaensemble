@@ -62,7 +62,7 @@ Tasks are not the same as Runs. One Task may have several Runs (retries, fan-out
 
 One execution attempt by one Executor for one Task. Records: the Executor, the Role version, the model, tokens in and out, the tools used, the files touched, the window bucket, start and end timestamps, the outcome, the gate's findings, and a pointer to what the Run produced.
 
-A Run is written once, when there is evidence of how it ended (see *Evidence of an end*). Three things are kept apart on the row: what the agent reported (`reported_outcome`), what the runtime established (`runtime_outcome`), and what a check verified (`verified_state`). The headline `outcome` is `ok` or `partial` only for a Run that completed (its result was delivered, or its stop was confirmed) and whose report says as much. It is `failed` when the runtime reported a failure or a completed Run's report says so, `interrupted` when the session was seen to end and the Run had never tried to stop, `budget_exceeded` or `recording_failed` when that cause is on record, and `unknown` when nothing showed how the Run ended, or that it has. An `ok` that no check backed is displayed as `ok (reported)`. A failed Run carries a failure reason (`cost_gate_block`, `manifest_invalid`, `timeout`, `exception`, `other`, or a sentence saying what was and was not observed).
+A Run is written once, when there is evidence of how it ended (see *Evidence of an end*). Three things are kept apart on the row: what the agent reported (`reported_outcome`), what the runtime established (`runtime_outcome`), and what a check verified (`verified_state`). The headline `outcome` is `ok` or `partial` only for a Run that completed (its result was delivered, or its stop was confirmed) and whose report says as much. It is `failed` when the runtime reported a failure or a completed Run's report says so, `interrupted` when the session was seen to end and the Run had never been seen to stop, `budget_exceeded` or `recording_failed` when that cause is on record, and `unknown` when nothing showed how the Run ended, or that it has. An `ok` that no check backed is displayed as `ok (reported)`. A failed Run carries a failure reason (`cost_gate_block`, `manifest_invalid`, `timeout`, `exception`, `other`, or a sentence saying what was and was not observed).
 
 The Ledger is the table of Runs. Every Run is append-only; corrections happen by writing a new Run that supersedes the prior one.
 
@@ -350,7 +350,7 @@ Nothing showed how the Run ended: the runtime stopped listing it and no stop of 
 ### `interrupted` (outcome)
 **Shape:** Value of the `runs.outcome` column.
 
-The session was seen to end, and the Run had never tried to stop. Rows written by versions before 0.4.0 used this value more widely, for any Run whose result was not recorded; some of those Runs went on to finish.
+The session was seen to end, and the Run had never been seen to stop. That is all it says: the session may have stopped the Run a moment earlier, or its end may have cut the Run off. Rows written by versions before 0.4.0 used this value more widely, for any Run whose result was not recorded; some of those Runs went on to finish.
 
 ### `budget_exceeded` (outcome)
 **Shape:** Value of the `runs.outcome` column.
