@@ -547,7 +547,7 @@ The gate runs once per finished Run, at the moment the Run's output is known: in
 3. For each axis, invoke its runner (`metaensemble/lib/quality_runners.py`). Each runner returns a `QualityAxis` with a state, a status, findings, and a raw metric. Tools are looked up in the project's own virtual environment first.
 4. Aggregate with `worst_state`; build a `QualityGateDecision` carrying the axes, the `verified_state`, the four-option Principal surface (when state ≠ AUTO), and the one-paragraph English summary.
 5. Persist `quality_state`, `quality_findings_json` and `verified_state` on the Run row in the Ledger.
-6. On NOTIFY or BLOCK, surface the summary to the Coordinator via `systemMessage`.
+6. On NOTIFY or BLOCK, show the Principal the surface below (`systemMessage`). After a dispatch the session waited on, that is when the result arrives, and the Coordinator is given the same text (`additionalContext`). A background Run is written at the end of a turn, and its surface closes that turn's summary; the Coordinator is not given it.
 
 ### Tool installation
 
@@ -555,22 +555,22 @@ Runners are declared in `pyproject.toml` under `[project.optional-dependencies] 
 
 ### Principal-facing surface
 
-Same shape as the cost-gate surface, four options:
+The gate's summary, four options, and the command that records a choice against the Run's id:
 
 ```
-## MetaEnsemble quality gate — block
-Deliverable from {alias} fails the quality gate.
-Failures: {axis: state pairs}.
-Findings: {top three with file:line}.
+## MetaEnsemble quality gate — Run {run_id}
+Quality gate would BLOCK this Deliverable. Failures: {axis} → {state}: {first finding} (+{n} more); ...
 
 Options:
-  1. Accept the Deliverable as-is, log the override
-  2. Send to peer review with the findings as the brief
-  3. Re-dispatch with the findings folded into acceptance criteria
-  4. Split the work, dispatch the remediation as its own Task
+  1. Accept the Deliverable as-is — log the override in the Ledger
+  2. Send to peer review — a second Executor of a different Role checks the findings
+  3. Re-dispatch with the findings folded into the Manifest's acceptance criteria
+  4. Split — dispatch the remediation as a separate Task
+
+The Principal's choice is recorded with: "$HOME/.metaensemble/runtime/bin/me-run" decide {run_id} --gate quality --option <1-4>
 ```
 
-NOTIFY uses the same shape with `Default: proceed`. BLOCK uses `Default: paused`. The Coordinator surfaces the options without inventing new ones, the same discipline the cost gate enforces.
+On NOTIFY the summary reads `Quality gate would NOTIFY. Concerns: ...`. When some axes did not run, it ends by naming them. The surface carries no default line: the Run is over, and the Deliverable stays as it is whatever is chosen. The Coordinator surfaces the options without inventing new ones, the same discipline the cost gate enforces.
 
 ### Why after the Run
 
@@ -578,7 +578,7 @@ The cost gate fires before dispatch because cost is a property of the *intended*
 
 ### The Principal's decision on a Deliverable
 
-The Principal accepts the Deliverable as it is (option 1), routes it to peer review, re-dispatches, or splits the work, and `metaensemble decide <run_id> --gate quality --option <1-4>` writes the choice to the Ledger (`decisions`, §5). Option 1 is recorded as overriding the gate, with the axes that had flagged the Deliverable and what each had found. The Run row is not changed. After a foreground dispatch the surface, with the Run's id, goes to the Principal and to the Coordinator; for a Run recorded when a turn ends, the turn's summary names the Run. A Deliverable the gate did not flag asks for no decision, and none can be recorded for it. Project-level threshold relaxation lives in `<project>/.metaensemble/quality.yaml`.
+The Principal accepts the Deliverable as it is (option 1), routes it to peer review, re-dispatches, or splits the work, and `metaensemble decide <run_id> --gate quality --option <1-4>` writes the choice to the Ledger (`decisions`, §5). Option 1 is recorded as overriding the gate, with the axes that had flagged the Deliverable and what each had found. The Run row is not changed. After a foreground dispatch the surface goes to the Principal and to the Coordinator. A Run recorded when a turn ends ran in the background: its surface closes that turn's summary, for the Principal, and the Coordinator is not given it. A Deliverable the gate did not flag asks for no decision, and none can be recorded for it. Project-level threshold relaxation lives in `<project>/.metaensemble/quality.yaml`.
 
 ---
 

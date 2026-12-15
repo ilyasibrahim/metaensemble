@@ -7,6 +7,11 @@ background Run the runtime no longer lists is over and is written to the
 Ledger; one it still lists is left alone. Then it surfaces Executors active,
 Runs completed, recorded outputs and window percentage consumed.
 
+A Run written here ran in the background, so this is where the Principal first
+hears what the quality gate made of its Deliverable. A flagged one is shown
+below the digest as after a foreground dispatch: the finding, the four
+options, and the command that records a choice against the Run's id.
+
 Outside an adopted project it shows the plan-usage lines only and touches no
 project state.
 
@@ -34,6 +39,7 @@ from metaensemble.hooks._common import (  # noqa: E402
 )
 from metaensemble.lib.config import effective_capacity_tokens, load_budget_config  # noqa: E402
 from metaensemble.lib.continuity import pending_line, token_caveat_line  # noqa: E402
+from metaensemble.lib.decisions import quality_surface  # noqa: E402
 from metaensemble.lib.ledger import Ledger  # noqa: E402
 from metaensemble.lib.native_state import (  # noqa: E402
     SevenDayLine,
@@ -45,6 +51,7 @@ from metaensemble.lib.native_state import (  # noqa: E402
     resolve_window_report,
 )
 from metaensemble.lib.lifecycle import candidate_state_dirs, settle_turn  # noqa: E402
+from metaensemble.lib.quality_gate import QUALITY_OPTIONS  # noqa: E402
 from metaensemble.lib.runtime_state import (  # noqa: E402
     get_session_burn,
     get_window_burn as get_runtime_burn,
@@ -258,7 +265,7 @@ def _format_digest(
     session_main_tokens: int,     # window-scoped main agent tokens
     session_me_tokens: int,       # window-scoped MetaEnsemble Ledger tokens
     session_main_lifetime: int = 0,  # session-lifetime main agent tokens
-    gate_notes: list[str] | None = None,
+    gate_surfaces: list[str] | None = None,  # verdicts on Runs settled at this turn's end
     pending: str | None = None,   # dispatches that are not in the Ledger yet
     token_note: str | None = None,  # a figure from the Ledger holds floors or estimates
     more_than_looked_at: bool = False,  # the project holds more Runs than were read
@@ -329,8 +336,8 @@ def _format_digest(
             lines.append(f"  - ...and {len(outputs) - 10} more")
     else:
         lines.append("- Outputs recorded: none")
-    for note in gate_notes or []:
-        lines.append(f"- {note}")
+    for surface in gate_surfaces or []:
+        lines.extend(["", surface])
     return "\n".join(lines)
 
 
@@ -350,15 +357,17 @@ def _run() -> int:
         # Settle this session's finished Runs first, so the digest counts them.
         # `background_tasks` is the runtime's own list of what is still in
         # flight; when the key is absent the runtime could not be asked.
-        gate_notes: list[str] = []
+        gate_surfaces: list[str] = []
         if session_id:
             dirs = candidate_state_dirs(ctx.state_dir if ctx else None, session_id)
             if dirs:
                 for written in settle_turn(dirs, session_id, payload.get("background_tasks")):
                     if written.gate_summary:
-                        # Flagged by the quality gate. The id is what a
-                        # choice is recorded against (`metaensemble decide`).
-                        gate_notes.append(f"{written.gate_summary} (Run `{written.run_id}`)")
+                        # Flagged by the quality gate. The Principal is handed
+                        # the same decision as after a foreground dispatch.
+                        gate_surfaces.append(
+                            quality_surface(written.run_id, written.gate_summary, QUALITY_OPTIONS)
+                        )
 
         window_id = current_window_id()
         runtime_burn = get_runtime_burn(window_id=window_id)
@@ -442,7 +451,7 @@ def _run() -> int:
             session_main_tokens=session_main_window,
             session_me_tokens=session_me_window,
             session_main_lifetime=session_main_lifetime,
-            gate_notes=gate_notes,
+            gate_surfaces=gate_surfaces,
             pending=pending_line(ctx.state_dir),
             token_note=(
                 token_caveat_line(ledger_burn.floor_runs, ledger_burn.estimated_runs)

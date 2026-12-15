@@ -27,6 +27,7 @@ from metaensemble.lib.decisions import (
     file_sha256,
     gate_records,
     params_fingerprint,
+    quality_surface,
     record_cost_decision,
     record_quality_decision,
 )
@@ -45,11 +46,15 @@ from metaensemble.tests.test_fit_to_adopt import (
     _adopt_on,
     adopted_project,
     completed,
+    launched,
     pending,
     post,
     pre,
     run_hook,
+    running,
     runs,
+    stop,
+    subagent_stop,
     write_event,
 )
 
@@ -312,6 +317,36 @@ def test_one_approval_is_taken_by_one_caller(tmp_path, isolated_home):
         ledger.close()
     assert first is not None and first.run_id == run_id
     assert second is None, "the same approval was handed out twice"
+
+
+def test_a_caller_that_loses_the_race_for_an_approval_is_given_none(tmp_path, isolated_home, monkeypatch):
+    """Two dispatches reach the gate at the same moment and both find the approved record.
+
+    Only one of them can move it. The other finds it gone when its own move
+    fails, and must not start on the approval the first one took.
+    """
+    project = adopted_project(tmp_path)
+    run_id = hold(project, isolated_home)
+    decide(project, run_id, 1)
+    fingerprint = Fingerprint(session_id="s1", role_id="backend", prompt_sha256=prompt_fingerprint(OUTSIZED),
+                              params_sha256=params_fingerprint({}))
+    move = os.replace
+    moved_by_the_other: list[str] = []
+
+    def the_other_caller_moves_it_first(source, target):
+        move(source, target)
+        moved_by_the_other.append(Path(target).name)
+        return move(source, target)
+
+    monkeypatch.setattr("metaensemble.lib.decisions.os.replace", the_other_caller_moves_it_first)
+    ledger = open_ledger(project)
+    try:
+        late = claim_approval(ledger, state(project), fingerprint, ("run_size",))
+    finally:
+        ledger.close()
+    assert len(moved_by_the_other) == 1, "the approved record was not found, so the race was not played out"
+    assert late is None, "a caller whose move failed was still given the approval"
+    assert open_records(project) == []
 
 
 def test_a_record_that_cannot_be_read_approves_nothing(tmp_path, isolated_home):
@@ -604,6 +639,39 @@ def test_accepting_a_flagged_deliverable_is_recorded_as_overriding_the_gate(tmp_
     assert "not accepted yet" in follow
 
 
+def test_a_background_runs_verdict_reaches_the_principal_with_its_options_when_the_turn_ends(tmp_path, isolated_home):
+    """Defect: a Run that ran in the background is recorded when its turn ends, and its verdict
+    was one line of that turn's summary, with no options and no way to answer it."""
+    project = adopted_project(tmp_path, "gated")
+    (project / "mod.py").write_text("def f():\n    return 1\n")
+    (project / "test_mod.py").write_text("def test_f():\n    assert False\n")
+    pre(project, isolated_home, session="s1", tool_use_id="t1")
+    post(project, isolated_home, session="s1", tool_use_id="t1", response=launched("a1"))
+    write_event(project, isolated_home, session="s1", path=project / "mod.py", agent_id="a1")
+    subagent_stop(project, isolated_home, session="s1", agent_id="a1", last="Done.",
+                  background_tasks=[running("a1")])
+    _rc, out, _ = stop(project, isolated_home, session="s1", background_tasks=[])
+
+    [row] = runs(project)
+    assert row["end_evidence"] == "subagent_stop", "the Run was not recorded at the end of the turn"
+    assert row["quality_state"] in ("notify", "block"), f"the gate did not flag the Run: {row['quality_findings_json']}"
+
+    summary = out["systemMessage"]
+    assert f"quality gate — Run {row['run_id']}" in summary, "the summary does not name the Run the verdict is on"
+    assert "1 test failure(s)" in summary
+    for line in ("1. Accept the Deliverable as-is", "2. Send to peer review", "3. Re-dispatch", "4. Split"):
+        assert line in summary, f"the Principal is not shown option `{line}`"
+    assert f"decide {row['run_id']} --gate quality --option <1-4>" in summary
+
+    # The id the summary gives is the one a choice is recorded against.
+    decision, _follow = decide(project, row["run_id"], 1, gate=GATE_QUALITY)
+    assert (decision.choice, decision.overrode_gate) == ("accept", 1)
+
+    # The verdict is given once. The next turn's summary does not repeat it.
+    _rc, later, _ = stop(project, isolated_home, session="s1", background_tasks=[])
+    assert "quality gate" not in later["systemMessage"]
+
+
 def test_a_deliverable_the_gate_did_not_flag_asks_for_no_decision(tmp_path, isolated_home):
     project = adopted_project(tmp_path)
     pre(project, isolated_home, session="s1", tool_use_id="t1")
@@ -685,6 +753,44 @@ def test_the_option_numbers_shown_are_the_ones_recorded():
             choice = DECISION_CHOICES[gate][option["id"]]
             assert words[(gate, choice)] in option["label"], \
                 f"option {option['id']} of the {gate} gate is shown as `{option['label']}` and recorded as `{choice}`"
+
+
+def test_the_user_guide_shows_each_surface_as_the_hook_prints_it(tmp_path):
+    """The guide's examples are what a person will see at a gate. Each is built here by the code
+    that prints the surface, from the figures the guide uses, and must be in the guide word for word."""
+    from metaensemble.hooks.pre_task import _format_decision_surface
+    from metaensemble.lib.config import load_budget_config
+    from metaensemble.lib.cost_gate import evaluate
+    from metaensemble.lib.quality_gate import QUALITY_OPTIONS, GateState, build_decision
+    from metaensemble.lib.quality_runners import _ran
+
+    guide = (ROOT / "docs" / "USER-GUIDE.md").read_text(encoding="utf-8")
+    defaults = load_budget_config(user_path=tmp_path / "none.yaml", project_path=tmp_path / "none.yaml")
+    window = dict(remaining_window_tokens=70_000, used_window_tokens=18_000, window_capacity_tokens=88_000,
+                  config=defaults)
+
+    held_first = evaluate(estimated_tokens=8000, is_irreversible=True, is_novel_pattern=True, pattern_runs=0,
+                          irreversible_because="its Manifest declares the work irreversible", **window)
+    assert _format_decision_surface(held_first, 8000, blocked=True,
+                                    run_id="01a2794b-c6f1-7ec2-bc36-bf479d5806a2") in guide, \
+        "the guide's example of a held dispatch is not what the cost gate prints"
+
+    flagged = evaluate(estimated_tokens=24_100, is_irreversible=False, is_novel_pattern=False, **window)
+    assert _format_decision_surface(flagged, 24_100, blocked=False,
+                                    run_id="01a2794b-c47c-71ea-ad58-ce1c8681e9b1") in guide, \
+        "the guide's example of a flagged dispatch is not what the cost gate prints"
+
+    verdict = build_decision((
+        _ran("correctness", GateState.AUTO, ("14 passed",), 0.0),
+        _ran("security", GateState.BLOCK, ("high: subprocess_popen_with_shell_equals_true (login.py:42)",
+                                           "medium: hardcoded_password_string (login.py:18)"), 2.0),
+        _ran("maintainability", GateState.NOTIFY, ("F401: `os` imported but unused (login.py:3)",
+                                                   "E711: comparison to None (login.py:27)",
+                                                   "F841: local variable `token` is assigned to but never used "
+                                                   "(login.py:31)"), 7.0),
+    ))
+    assert quality_surface("01a279af-ff92-7660-bb02-a853c7f73a19", verdict.summary, QUALITY_OPTIONS) in guide, \
+        "the guide's example of a flagged Deliverable is not what the quality gate prints"
 
 
 # --- The command ---------------------------------------------------------------

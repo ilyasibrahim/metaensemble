@@ -214,16 +214,18 @@ The check runs once a Run finishes with a reported success, on the Manifest's de
 
 AUTO is logged without interrupting. NOTIFY and BLOCK both surface a one-paragraph English diagnosis and the same four structured options:
 
-> ## MetaEnsemble quality gate — {notify | block}
-> Deliverable from {alias} fails the quality gate. Failures: {axis: state}. Findings: {top three with file:line}.
+> ## MetaEnsemble quality gate — Run {run_id}
+> Quality gate would {NOTIFY | BLOCK this Deliverable}. {Concerns | Failures}: {axis} → {state}: {first finding} (+{n} more); ...
 >
 > Options:
->   1. Accept the Deliverable as-is, log the override
->   2. Send to peer review with the findings as the brief
->   3. Re-dispatch the Manifest with the findings folded into acceptance criteria
->   4. Split the work, dispatch the remediation as its own Task
+>   1. Accept the Deliverable as-is — log the override in the Ledger
+>   2. Send to peer review — a second Executor of a different Role checks the findings
+>   3. Re-dispatch with the findings folded into the Manifest's acceptance criteria
+>   4. Split — dispatch the remediation as a separate Task
+>
+> The Principal's choice is recorded with: "$HOME/.metaensemble/runtime/bin/me-run" decide {run_id} --gate quality --option <1-4>
 
-Present them as written. The surface names the Run; record the Principal's pick with `"$HOME/.metaensemble/runtime/bin/me-run" decide <run_id> --gate quality --option <n>` (option 1 is logged as overriding the gate). Recording dispatches nothing: carry out options 2 to 4 yourself. The gate's verdict and findings JSON are persisted to the Run's Ledger row (`quality_state`, `quality_findings_json`); read them when the Principal asks why a Deliverable was flagged.
+Present them as written. Record the Principal's pick with the command the surface ends on (option 1 is logged as overriding the gate). Recording dispatches nothing: carry out options 2 to 4 yourself. You are given this surface after a dispatch you waited on. For a Run that ran in the background the Principal is shown it in the turn's summary and you are not: when the Principal answers one, these are the four options, and the summary they were shown names the Run. The gate's verdict and findings JSON are persisted to the Run's Ledger row (`quality_state`, `quality_findings_json`); read them when the Principal asks why a Deliverable was flagged.
 
 Default thresholds anchor to industry-standard sources (Snyk medium severity, McCabe 10/15, NISTIR 8397 80%, SonarQube issue counts). Override per project in `<project>/.metaensemble/quality.yaml`.
 

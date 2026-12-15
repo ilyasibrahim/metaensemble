@@ -190,12 +190,14 @@ the way you would brief a chief of staff.
 
 The Coordinator will respond in English with a plan: which Executors will run, which Manifest they will work from, what the budget is. Read three or four sentences and either approve or redirect.
 
-If the proposed work is small and the 5-hour window has headroom, the Coordinator dispatches without asking. If either the run is large or the window is running low, the Coordinator pauses before dispatching and brings you in:
+Small, familiar work that can be undone is dispatched without asking while the 5-hour window has headroom. Work that is large, that cannot be undone, or that is new to the project is held at the gate and brought to you, and so is any dispatch once the window runs low. This request is the first of its kind in the project and its Manifest declares it irreversible, so you would see:
 
 ```
-MetaEnsemble cost gate — block
-  Reason: action is irreversible; mandatory peer review and Principal approval
-  Estimated tokens: 8000 (9.1% of window capacity)
+## MetaEnsemble cost gate — block
+Reason: action is irreversible (its Manifest declares the work irreversible); mandatory peer review and Principal approval; also novel Manifest pattern; first occurrence blocks for Principal review
+Estimated tokens: 8000 (9.1% of window capacity)
+
+Hint: this Role has not yet finished this Manifest task successfully 2 time(s). Option 1 lets it run. From 2 successful Run(s) the gate only flags the pattern, and from 3 it proceeds quietly.
 
 Options:
   1. Approve and proceed at current tier
@@ -204,6 +206,8 @@ Options:
   4. Send the Manifest back for revision
 
 Default: paused. Choose an option to proceed.
+The Principal's choice is recorded with: "$HOME/.metaensemble/runtime/bin/me-run" decide 01a2794b-c6f1-7ec2-bc36-bf479d5806a2 --gate cost --option <1-4>
+Once option 1 is recorded, this same dispatch, sent again unchanged, proceeds once.
 ```
 
 You pick a number. The Coordinator records your choice in the Ledger and acts on it; it never chooses for you. Option 1 lets this same dispatch through, once: the Coordinator sends it again unchanged, and it starts. On NOTIFY the same options appear with `Default: proceed. The dispatch has started; to change course, stop it and choose an option.` A flagged dispatch is not held: it starts as the notice appears.
@@ -384,9 +388,9 @@ threshold to be crossed. That part is the Coordinator's judgment; no
 hook enforces it. You will see something like:
 
 ```
-MetaEnsemble cost gate — notify
-  Reason: this dispatch is 27.4% of window capacity (soft limit 20%)
-  Estimated tokens: 24100 (27.4% of window capacity)
+## MetaEnsemble cost gate — notify
+Reason: this dispatch is 27.4% of window capacity (soft limit 20%)
+Estimated tokens: 24100 (27.4% of window capacity)
 
 Options:
   1. Approve and proceed at current tier
@@ -395,11 +399,13 @@ Options:
   4. Send the Manifest back for revision
 
 Default: proceed. The dispatch has started; to change course, stop it and choose an option.
+A choice the Principal makes is recorded with: "$HOME/.metaensemble/runtime/bin/me-run" decide 01a2794b-c47c-71ea-ad58-ce1c8681e9b1 --gate cost --option <1-4>
 ```
 
-The block surface is identical apart from the header and the closing
-line, which reads `Default: paused. Choose an option to proceed.`
-You pick a number. *Window-pressure* escalations are especially
+The block surface differs in its header and its closing lines, which
+read `Default: paused. Choose an option to proceed.` and say that the
+same dispatch, sent again unchanged, proceeds once after option 1 is
+recorded. You pick a number. *Window-pressure* escalations are especially
 important because they affect what your remaining session budget
 pays for — spending the last 20% of the window on a single dispatch
 trades away several smaller ones later in the same window.
@@ -463,8 +469,8 @@ the commands you configure under `axis_commands` in
 `.metaensemble/quality.yaml` (for example `npm test --silent` as the
 correctness command), each reported under a distinct `<axis>:cmd` name.
 The check never blocks the dispatch itself — the work has already been
-done — but it surfaces findings to the Coordinator, which surfaces them
-to you, when output crosses a threshold.
+done — but when output crosses a threshold it shows you what it found
+and asks what to do with the Deliverable.
 
 The check says what it checked. Each axis reports one of four statuses:
 **passed**, **failed**, **not run** (the tool is missing, there was
@@ -495,27 +501,31 @@ The five axes anchor to industry-standard sources:
   Absolute line coverage below 80% (the floor NISTIR 8397 settled on)
   BLOCKs; within five points above the floor NOTIFYs.
 
-The Coordinator surfaces the worst-of-axes verdict and four
+When the check flags a Deliverable you are shown the worst-of-axes
+verdict, the first finding of each axis that flagged it, and four
 structured options:
 
 ```
-## MetaEnsemble quality gate — block
-Deliverable from be-9c1 fails the quality gate.
-Failures: security: block, maintainability: notify.
-Findings:
-  - bandit B602 high in src/auth/login.py:42 — subprocess with shell=True
-  - bandit B105 medium in src/auth/login.py:18 — hardcoded password
-  - ruff F401 in src/auth/login.py:3 — unused import
+## MetaEnsemble quality gate — Run 01a279af-ff92-7660-bb02-a853c7f73a19
+Quality gate would BLOCK this Deliverable. Failures: security → block: high: subprocess_popen_with_shell_equals_true (login.py:42) (+1 more); maintainability → notify: F401: `os` imported but unused (login.py:3) (+2 more).
 
 Options:
-  1. Accept the Deliverable as-is, log the override
-  2. Send to peer review with the findings as the brief
-  3. Re-dispatch the Manifest with the findings folded in
-  4. Split the work, dispatch the remediation as its own Task
+  1. Accept the Deliverable as-is — log the override in the Ledger
+  2. Send to peer review — a second Executor of a different Role checks the findings
+  3. Re-dispatch with the findings folded into the Manifest's acceptance criteria
+  4. Split — dispatch the remediation as a separate Task
+
+The Principal's choice is recorded with: "$HOME/.metaensemble/runtime/bin/me-run" decide 01a279af-ff92-7660-bb02-a853c7f73a19 --gate quality --option <1-4>
 ```
 
-The surface names the Run and ends with the command that records your
-choice (`metaensemble decide <run id> --gate quality --option <1-4>`).
+After a dispatch the session waited on, this appears when the result
+arrives, and the Coordinator is given the same text, so you can answer
+in plain words and have it record your choice. A Run that ran in the
+background is recorded when the turn it ended in is over, so its verdict
+closes that turn's summary. The Coordinator is not given that one. Tell
+it which Run and which option, or record the choice yourself with the
+command the surface ends on.
+
 Accepting the Deliverable as it is (option 1) is written to the Ledger
 as a choice that overrode the gate, with what the gate had found. The
 other three are recorded as choices too; recording one dispatches

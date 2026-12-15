@@ -2015,4 +2015,3 @@ def test_ledger_writes_no_mirror(tmp_path, isolated_home):
     post(project, isolated_home, session="s1", tool_use_id="t1", response=completed("a1", "Done."))
     assert len(runs(project)) == 1
     assert not (project / ".metaensemble" / "state" / "runs.jsonl").exists()
-
