@@ -87,10 +87,11 @@ tasks × 5 seeds — at a USD 0.60 per-run cap, executor `claude-sonnet-5`
 (exact IDs from run payloads), observed cost USD 140.55, report checked
 in at `evals/reports/20260704T140844Z-full.md`. The cycle ran on v0.3.0
 and has not been re-run. Version 0.4.0 changes where the framework
-writes, what it records, and how the deliverable check judges; it does
-not change how work is dispatched. The figures below therefore describe
-v0.3.0, and the quality-gate ablation in particular should be read as a
-measurement of that version's gate. Three findings:
+writes, what it records, how the deliverable check judges, and what the
+cost gate holds and lets through on the Principal's choice; it does not
+otherwise change how work is dispatched. The figures below therefore
+describe v0.3.0, and the quality-gate ablation in particular should be
+read as a measurement of that version's gate. Three findings:
 
 1. **Quality parity, cost penalty.** `MM_full` matches single-agent
    acceptance quality (33/40 vs 34–35/40 raw pass) but spends 1.55× the

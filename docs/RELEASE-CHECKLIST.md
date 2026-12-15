@@ -147,7 +147,10 @@ For `0.4.0`, public copy may claim:
 - append-only Ledger records, written once on evidence of how the Run
   ended, with reported, runtime and verified outcomes kept apart
 - that the hooks act only in a project adopted on the machine
-- local cost gating
+- local cost gating: a dispatch the gate judges costly, irreversible or
+  new is held, and proceeds once on the Principal's recorded choice
+- a record of what the Principal chose at each gate, and of whether the
+  choice let through something the gate had held
 - five-axis deliverable checks that report each axis as passed, failed,
   not run or disabled: built-in Python runners for `.py` files, and
   project-configured `axis_commands` for other files
@@ -187,3 +190,11 @@ measured. It must NOT claim:
 - behavior on a Claude Code version other than the tested one, beyond
   "a Run whose events do not carry what the hooks read is recorded as
   `unknown`"
+- that the record of a decision shows who entered it: the Coordinator
+  enters it on the Principal's word
+- that the cost gate sees the commands an Executor goes on to run: it
+  judges dispatches
+- that peer review of irreversible work is enforced: it is a rule of the
+  Coordinator's protocol, and no hook checks that one took place
+- that a window budget caps what a Run spends: it is checked before a
+  dispatch starts, and what the Run then spends is recorded

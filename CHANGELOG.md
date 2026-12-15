@@ -12,10 +12,12 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 Makes the framework fit to adopt. It now acts only where you adopted it,
 and its record says only what was observed. The cost gate's options take
 effect: a dispatch it holds proceeds when you choose to let it, and the
-Ledger records what you chose at a gate. How work is dispatched does not
-otherwise change. A project adopted with an earlier version is moved over
-with `metaensemble migrate`, which snapshots the Ledger first and can be
-undone.
+Ledger records what you chose at a gate. The gate also holds a dispatch
+that is declared irreversible or whose instructions match the project's
+list, and refuses one that names a Manifest it cannot find. How work is
+dispatched does not otherwise change. A project adopted with an earlier
+version is moved over with `metaensemble migrate`, which snapshots the
+Ledger first and can be undone.
 
 ### Upgrading
 
