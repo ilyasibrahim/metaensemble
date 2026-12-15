@@ -96,7 +96,7 @@
       "properties": {
         "mandatory_for_reversibility": {
           "type": "boolean",
-          "description": "If true, peer review fires automatically when the Task action is irreversible."
+          "description": "If true, the protocol requires the Coordinator to send the work to peer review when the Task is irreversible. No hook checks that a review took place."
         },
         "reviewer_role_must_differ": {
           "type": "boolean",

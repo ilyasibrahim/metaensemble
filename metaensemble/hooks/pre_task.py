@@ -10,7 +10,8 @@ responsibilities (per ARCHITECTURE.md §8):
 2. Materialize the rows that downstream queries depend on (`roles`,
    `executors`, `tasks`), all idempotent.
 3. Validate the Manifest if one is referenced via the `[manifest: hm-...]`
-   prompt marker.
+   prompt marker. A dispatch whose Manifest is missing or invalid is
+   refused: the gate judges a dispatch by its Manifest.
 4. Estimate token cost from the prompt text and run the cost gate.
 5. Stamp a pending-Run sidecar on disk so PostToolUse can complete the
    record.
@@ -325,6 +326,19 @@ def _persist_decision_sentinel(
         pass
 
 
+def _explain_missing_manifest(manifest_id: str, run_state_dir: Path) -> str:
+    """What the Coordinator is told when the Manifest a dispatch names is not on disk."""
+    folder = run_state_dir.parent / "manifests"
+    return (
+        f"Manifest `{manifest_id}`, which this dispatch names, was not found: "
+        f"no `{manifest_id}.yaml` is in `{folder}`.\n"
+        "  The gate reads a Manifest's budget, its `irreversible` declaration and its task "
+        "from that file, so a dispatch whose Manifest it cannot read does not start.\n"
+        "  Write the Manifest there, or correct the id in the `[manifest: ...]` marker, "
+        "and send the dispatch again."
+    )
+
+
 def _resolve_manifest(
     ledger: Ledger, manifest_id: str | None, session_id: str, run_state_dir: Path
 ) -> tuple[str | None, dict | None, str, int | None, int | None]:
@@ -345,7 +359,12 @@ def _resolve_manifest(
             f"prompt referenced manifest_id {manifest_id} but no file matched",
             {"manifest_id": manifest_id, "session_id": session_id},
         )
-        return None, None, "task", None, None
+        # A dispatch that names a Manifest is governed by it: its budget, its
+        # `irreversible` declaration and its task are read from the file. When
+        # the file is not there the gate cannot judge the dispatch, so the
+        # dispatch does not start.
+        emit(_block_payload(_explain_missing_manifest(manifest_id, run_state_dir)))
+        return None, None, "task", None, 0
 
     try:
         manifest_data = load_manifest(resolved)

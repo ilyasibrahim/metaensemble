@@ -293,7 +293,7 @@ Reverse-converts MetaEnsemble Roles back into Claude Code agent files. The docum
 ## Cross-cutting concepts
 
 ### Window budget
-A specific quantity of tokens reserved for a Task or workflow, declared in the Manifest and enforced by the PreToolUse hook. Budgets are advisory at the soft threshold and binding at the hard threshold.
+A specific quantity of tokens reserved for a Task or workflow, declared in the Manifest. The PreToolUse hook checks it before the dispatch starts: over the soft threshold the dispatch is flagged, and over the hard threshold it is held for the Principal. What a Run goes on to spend is recorded, not capped.
 
 ### Model tier
 One of `opus`, `sonnet`, `haiku`. Declared in the Role spec; overridable per Run via Manifest constraints. Tiering is the largest single budget lever in MetaEnsemble.

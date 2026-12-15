@@ -374,8 +374,9 @@ def test_another_model_or_mode_makes_it_a_different_dispatch(tmp_path, isolated_
 # --- The cost gate: unprecedented and irreversible work ------------------------
 
 
-def _small_manifest(project: Path, task: str, *, irreversible: bool | None = None) -> str:
-    manifest_id = f"hm-{uuid7()}"
+def _small_manifest(project: Path, task: str, *, irreversible: bool | None = None,
+                    manifest_id: str | None = None) -> str:
+    manifest_id = manifest_id or f"hm-{uuid7()}"
     extra = "" if irreversible is None else f"\n  irreversible: {str(irreversible).lower()}"
     (project / ".metaensemble" / "manifests" / f"{manifest_id}.yaml").write_text(
         f"manifest_id: {manifest_id}\nversion: 1\ntask: \"{task}\"\n"
@@ -492,6 +493,29 @@ def test_a_dispatch_that_asks_for_a_force_push_is_held_by_default(tmp_path, isol
     _rc, out, _ = pre(project, isolated_home, session="s1", tool_use_id="t2",
                       prompt="Rebase the branch and report what conflicts you hit.")
     assert not held(out) and out == {"continue": True}
+
+
+def test_a_dispatch_that_names_a_manifest_the_gate_cannot_find_does_not_start(tmp_path, isolated_home):
+    """Defect: a dispatch naming a Manifest whose file was not there ran as if it named none. Its
+    budget, its `irreversible` declaration and its pattern went unread, and only the hook's
+    error log said so."""
+    project = adopted_project(tmp_path)
+    missing = f"hm-{uuid7()}"
+    prompt = f"[manifest: {missing}] Deploy the release."
+    _rc, out, _ = pre(project, isolated_home, session="s1", tool_use_id="t1", prompt=prompt)
+    assert held(out), "a dispatch whose Manifest cannot be read was started"
+    reason = out["hookSpecificOutput"]["permissionDecisionReason"]
+    assert f"Manifest `{missing}`" in reason and "was not found" in reason
+    assert ".metaensemble/manifests" in reason, "the reason does not say where the Manifest belongs"
+    assert pending(project) == [] and runs(project) == []
+    assert open_records(project) == [], "a Manifest that is not there is not a matter of the Principal's choice"
+
+    # Once the Manifest is where the gate looks, the same dispatch is judged by it.
+    _small_manifest(project, "deploy-release", irreversible=True, manifest_id=missing)
+    _rc, out, _ = pre(project, isolated_home, session="s1", tool_use_id="t1", prompt=prompt)
+    assert held(out)
+    assert "its Manifest declares the work irreversible" in out["hookSpecificOutput"]["permissionDecisionReason"]
+    assert len(open_records(project)) == 1, "a dispatch held for the Principal leaves its record"
 
 
 def test_a_manifest_must_spell_the_declaration_as_true_or_false(tmp_path):

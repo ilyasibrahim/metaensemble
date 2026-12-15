@@ -612,6 +612,9 @@ python -m build --wheel
 
 `C12 FAIL` means the pinned interpreter has no `metaensemble` install at all (e.g. you uninstalled the package without running `user-teardown`). Same recovery, with an additional `pip install` step.
 
+**12. A dispatch is refused with `Manifest ... was not found`.**
+The dispatch names a Manifest with a `[manifest: hm-...]` marker, and no file of that name is in `<project>/.metaensemble/manifests/`. The gate reads a Manifest's budget, its `irreversible` declaration and its task from that file, so it does not start a dispatch whose Manifest it cannot read. Write the Manifest there, or correct the id, and send the dispatch again.
+
 ### Three diagnostic surfaces
 
 1. **`metaensemble doctor`** — fifteen live checks (C1, C6 marked as legacy SKIP), action-oriented status line. Always your first stop.
