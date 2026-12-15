@@ -254,7 +254,30 @@ CREATE TABLE runs (
   session_id             TEXT,          -- the session that dispatched it
   tool_use_id            TEXT           -- the runtime's id for the dispatch call itself
 );
+
+-- Decisions: what the Principal chose at a gate. Append-only, like runs.
+CREATE TABLE decisions (
+  decision_id    TEXT PRIMARY KEY,      -- UUIDv7
+  decided_ts     TEXT NOT NULL,
+  gate           TEXT NOT NULL,         -- cost | quality
+  run_id         TEXT NOT NULL,         -- the Run decided on. For a dispatch the cost gate
+                                        -- held, the id kept for it (§9)
+  option_id      INTEGER NOT NULL,      -- 1..4, as shown on the gate's surface
+  choice         TEXT NOT NULL,         -- cost: proceed | drop_tier | split | revise
+                                        -- quality: accept | peer_review | redispatch | split
+  gate_state     TEXT NOT NULL,         -- notify | block: what the gate had said
+  gate_reason    TEXT,
+  overrode_gate  INTEGER NOT NULL,      -- 1: the choice let through what the gate held or flagged
+  session_id     TEXT,
+  task_id        TEXT,
+  manifest_id    TEXT,
+  role_id        TEXT,
+  note           TEXT,
+  writer_version TEXT
+);
 ```
+
+A Decision is written once, when a choice is entered with `metaensemble decide`, and a Run row is never changed by one. The Ledger refuses a Decision that no gate surface offered: an option the gate does not have, a gate that raised nothing, or an `overrode_gate` that does not follow from the choice.
 
 Three answers are kept apart on every row written from 0.4.0 on. `reported_outcome` is what the agent said about its own work. `runtime_outcome` is what the runtime established. `verified_state` is what the quality gate proved. `outcome` remains the headline: it is `ok` only when the runtime showed that the Run completed (its result was delivered, or its stop was confirmed) and the report claims success. An `ok` that no check backed is displayed as `ok (reported)`, and a Run that was not seen to end is displayed with its claim beside it, as in `unknown (reported ok)`. Rows written by earlier versions have NULL in the 004 columns; that is how they are told apart, and `metaensemble migrate` lists them in `legacy-runs.json` with the cautions that apply.
 
@@ -323,6 +346,7 @@ expected_deliverables:
 constraints:
   model_tier: sonnet
   window_budget: 8000
+  irreversible: false   # true: the Task cannot be undone from inside the project (§9)
 
 acceptance:
   - "all expected exports present"
@@ -336,7 +360,7 @@ peer_review:
   dissent_handling: surface_minority
 ```
 
-YAML for human readability and git diff-friendliness; JSON Schema validation for correctness. Manifests live in `.metaensemble/manifests/<manifest_id>.yaml`. The `peer_review` block governs cross-Role validation (see §12) and is mandatory when the Task action is irreversible and the flag `mandatory_for_reversibility` is true.
+YAML for human readability and git diff-friendliness; JSON Schema validation for correctness. Manifests live in `.metaensemble/manifests/<manifest_id>.yaml`. The `peer_review` block governs cross-Role validation (see §12) and is mandatory when the Task action is irreversible and the flag `mandatory_for_reversibility` is true. `constraints.irreversible: true` is how a Manifest says its Task is irreversible: a push, a deploy, a publish, deleting or migrating data, a message sent to someone. The cost gate then holds the dispatch for the Principal whatever it costs (§9).
 
 ---
 
@@ -435,8 +459,8 @@ Following the SRE error-budget pattern, AWS Budgets, and Kubernetes admission co
 | State | Trigger | Behavior | Token cost of the gate |
 |---|---|---|---|
 | **Auto** | AUTO on both axes AND reversible AND not novel | Coordinator decides, dispatches, logs to Ledger. Zero narration. | ~0 (numeric hook check) |
-| **Notify** | At least one axis NOTIFY, none BLOCK | Surfaces a one-paragraph diagnosis and the same three structured options BLOCK would offer, with `default: proceed in a moment`. The dispatch proceeds unless intercepted; the structured payload is persisted to `state/notifies/<session>-<ts>.json` for Coordinator recovery. | ~40 tokens |
-| **Block** | At least one axis BLOCK OR irreversible action OR novel pattern | Coordinator emits three structured options with token estimates and waits for the Principal. Default action is `paused`. Persisted to `state/blocks/<session>-<ts>.json`. | ~80 tokens |
+| **Notify** | At least one axis NOTIFY, none BLOCK | Surfaces a one-paragraph diagnosis and the same four structured options BLOCK would offer, with `default: proceed in a moment`. The dispatch proceeds unless intercepted; the structured payload is persisted to `state/notifies/<session>-<ts>.json` for Coordinator recovery. | ~40 tokens |
+| **Block** | At least one axis BLOCK OR irreversible action OR novel pattern | Coordinator emits four structured options with token estimates and waits for the Principal. Default action is `paused`. Persisted to `state/blocks/<session>-<ts>.json`. | ~80 tokens |
 
 The gate is two-axis. *Axis 1 — run size* compares the dispatch's estimated tokens to the **window capacity** (a fixed reference, not a moving denominator). *Axis 2 — window headroom* compares the **remaining percentage** of capacity to two thresholds, surfacing "running out of window" as its own independent signal regardless of how big the next dispatch is.
 
@@ -458,9 +482,7 @@ thresholds:
   window_capacity_tokens: 88000
 
 irreversible_actions:
-  - "Write to existing files"
-  - "Bash matching git push|rm|DROP|DELETE"
-  - "any non-localhost network call"
+  - "Dispatch matching git push|force-push|force push|rm -rf|drop table|drop database|truncate table"
 
 novelty:
   treat_first_run_of_pattern_as_block: true
@@ -475,13 +497,13 @@ capacity_calibration:
 
 - **The threshold check runs in the PreToolUse hook as a numeric comparison.** Generating prose costs tokens; comparing numbers does not. The gate itself is near-zero cost.
 - **Blocking emits a structured options table, never a paragraph.** The Principal sees a list, not a wall of text.
-- **Reversibility overrides cost.** A 50-token git push still blocks because blast radius matters more than dollar cost. `Write to existing files` is evaluated against the file tool's target path at dispatch time: writes to new files do not trip that pattern; writes over existing files do. Standard SRE rule.
-- **Novelty escalates.** The first time the Ledger sees a new Manifest pattern, the gate blocks by default. Second time, it notifies. Third time, it auto-runs. The system learns Principal preferences without explicit configuration — same shape as the gradual-rollout pattern in feature-flag systems.
+- **Irreversibility overrides cost.** A small dispatch that cannot be undone is still held, because what it can break matters more than what it costs. The gate judges a dispatch, so irreversibility is a property of the work a dispatch asks for. Its Manifest declares it (`constraints.irreversible: true`), or what it asks for matches the project's list: a `Dispatch matching <regex>` entry is matched, ignoring case, against the prompt, the description and the Manifest's task and acceptance criteria, and any other entry as a plain phrase. A match is a reason to ask the Principal, not proof. The gate does not see the commands an Executor goes on to run, or the Coordinator's own; the runtime's permission settings govern those. Entries written for earlier versions (`Write to existing files`, `Bash matching ...`, `any non-localhost network call`) described such single commands and writes. They are still read, and they never match a dispatch. A list made up only of such entries is read as if it also held the default `Dispatch matching` entry, so a project adopted earlier is not left without one; an empty list matches nothing. An entry that is not a valid expression holds every dispatch and is named in the reason: when the gate cannot tell, it asks.
+- **Novelty wears off by running.** A Manifest pattern is a Role together with a Manifest's `task` name. The gate holds a pattern until it has finished successfully `drop_to_notify_after_n_runs` times (2), only flags it until `drop_to_auto_after_n_runs` (3), and lets it proceed quietly after that. Only a Run recorded as `ok` counts. A held dispatch runs when the Principal lets it, which is how a pattern becomes familiar. The gate needs no separate configuration to learn this; it reads the Ledger.
 - **Irreversibility triggers mandatory peer review.** Beyond blocking for explicit Principal approval, irreversible actions are dispatched with mandatory cross-Role peer review (see §12). The Coordinator gathers the reviewer's Deliverable before surfacing the original work to the Principal. Cross-Role review surfaces errors and assumptions the executing Role would miss in itself.
 
-### Override
+### The Principal's decision
 
-Override capability — bypassing the gate for genuinely urgent work and logging the override in the Ledger as a Run attribute — is reserved for a future release. Today, raising the thresholds in `~/.metaensemble/budgets.yaml` is the mechanism for relaxing the gate.
+A held dispatch waits for the Principal, and each of the four options is a choice the Ledger records (`decisions`, §5). The gate gives a held dispatch the id its Run will carry and keeps a record of it under `state/blocks/`: that id, the grounds it is held on, the session, the Role, and fingerprints of the prompt, of the call's other parameters and of the Manifest file. `metaensemble decide <id> --gate cost --option <1-4>` writes the choice. When the same dispatch is sent again, unchanged and in the same session, and the last choice recorded for it is option 1, the hook moves the record to `state/blocks/used/` and lets the dispatch start under that id, so the Decision and the Run share it. Moving the record is something only one caller can do, so one choice starts one dispatch. A changed prompt, another model or other parameter, a changed Manifest, another Role or another session is a different dispatch and is judged afresh, and an unreadable record approves nothing. The reason of a held dispatch names every ground that holds it, and an approval covers those grounds: if the gate has a further one when the dispatch is sent again, it holds the dispatch and asks again. A dispatch held while an approval for the same work is on record is told so, with what keeps that approval from applying. The Principal is told, each time, which Decision let a dispatch through. The record shows that a choice was entered and when. It cannot show who entered it: the Coordinator enters it on the Principal's word, and `metaensemble ledger decisions` is where the Principal reads what was entered. Changing a threshold in `budgets.yaml` remains the way to relax the gate for good.
 
 ---
 
@@ -554,9 +576,9 @@ NOTIFY uses the same shape with `Default: proceed`. BLOCK uses `Default: paused`
 
 The cost gate fires before dispatch because cost is a property of the *intended* Run. Quality is a property of what was actually produced, so it must fire after the Deliverable lands. The asymmetry shows in the failure mode: a cost-gate block prevents a Run that would have happened; a quality-gate block does not undo the Run — it surfaces options for what to do with the Deliverable that already exists.
 
-### Override
+### The Principal's decision on a Deliverable
 
-Same as the cost gate: there is no in-band override verb today. The Principal either accepts the Deliverable (option 1, logged as an override), routes it to peer review, re-dispatches, or splits the work. Project-level threshold relaxation lives in `<project>/.metaensemble/quality.yaml`. A future release will surface an explicit override verb that records to the Ledger as a Run attribute.
+The Principal accepts the Deliverable as it is (option 1), routes it to peer review, re-dispatches, or splits the work, and `metaensemble decide <run_id> --gate quality --option <1-4>` writes the choice to the Ledger (`decisions`, §5). Option 1 is recorded as overriding the gate, with the axes that had flagged the Deliverable. The Run row is not changed. After a foreground dispatch the surface, with the Run's id, goes to the Principal and to the Coordinator; for a Run recorded when a turn ends, the turn's summary names the Run. A Deliverable the gate did not flag asks for no decision, and none can be recorded for it. Project-level threshold relaxation lives in `<project>/.metaensemble/quality.yaml`.
 
 ---
 
@@ -651,7 +673,7 @@ is comfortable.
 
 An Executor of one Role completes the work, and one or more Executors of *different* Roles validate it. Cross-Role review surfaces errors and assumptions the executing Role would miss in itself, which is why productive teams routinely send backend changes to security review and architectural decisions to SRE review. Same-Role peer review is structurally weak; the value comes from the validating Role having a perspective the executing Role lacks.
 
-For irreversible actions (matching the cost gate's reversibility check in §9), peer review is **mandatory** rather than optional. The Coordinator triggers it automatically when a Manifest's `peer_review.mandatory_for_reversibility` flag is set and the proposed Task action affects shared state. Manual invocation via `--peer-review <reviewer-role>,...` works for any Task at any time.
+For irreversible actions (matching the cost gate's reversibility check in §9), peer review is **mandatory** rather than optional. The Coordinator triggers it when a Manifest declares its Task irreversible (`constraints.irreversible: true`) and its `peer_review.mandatory_for_reversibility` flag is set. The hold is enforced: the gate does not let the dispatch start until the Principal chooses. The review is a rule of the Coordinator's protocol, and no hook checks that one took place. Manual invocation via `--peer-review <reviewer-role>,...` works for any Task at any time.
 
 The Coordinator's synthesis surfaces any dissenting reviewer position alongside the executing Executor's Deliverable. A 2-1 split between a primary review and two dissents produces a Deliverable that names both positions with their reasoning. Dissent is not averaged away. The Manifest fields that govern this pattern are `peer_review.mandatory_for_reversibility`, `peer_review.reviewer_role_must_differ`, `peer_review.min_reviewers`, and `peer_review.dissent_handling`, defined in §7.
 

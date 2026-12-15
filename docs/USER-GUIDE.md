@@ -206,7 +206,7 @@ Options:
 Default: paused. Choose an option to proceed.
 ```
 
-You pick a number. The Coordinator proceeds with your choice; it never auto-overrides. On NOTIFY the same options appear with `Default: proceed in a moment. Choose an option to intercept.` so the dispatch goes through unless you stop it.
+You pick a number. The Coordinator records your choice in the Ledger and acts on it; it never chooses for you. Option 1 lets this same dispatch through, once: the Coordinator sends it again unchanged, and it starts. On NOTIFY the same options appear with `Default: proceed in a moment. Choose an option to intercept.` so the dispatch goes through unless you stop it.
 
 When the Executors are done, the Coordinator returns a Deliverable: a Markdown report in plain English describing what was done, what was decided, and what was discovered. You read it, decide whether to ship, and move on.
 
@@ -342,7 +342,8 @@ The seven slash commands above are what the Coordinator surfaces inside a Claude
 | | `metaensemble manifest scaffold <task> [-o <path>]` | Write a starter Manifest YAML (with TODO markers in every author-supplied field) to stdout, or to `-o <path>` (parent directories are created). The scaffold deliberately fails validation until the TODOs are replaced. |
 | | `metaensemble projects [--prune]` | List every folder Claude Code has run a session in, with its status (adopted, needs adopt, needs migrate, stray state, not adopted), run count, and last-run timestamp. `--prune` removes stale Claude Code project registrations whose cwd no longer exists before printing the table. |
 | Day-2 ops (read-only) | `metaensemble limits` / `standup` / `executors` / `perf` | Same as the slash commands above, callable from outside the session. |
-| | `metaensemble ledger {recent\|by-executor\|by-task\|window\|export}` | Ledger queries, and `export` to write every Run as JSON lines. |
+| | `metaensemble ledger {recent\|by-executor\|by-task\|window\|decisions\|export}` | Ledger queries. `decisions` lists what was chosen at the gates. `export` writes every Run as JSON lines. |
+| | `metaensemble decide <id> --gate {cost\|quality} --option {1..4} [--note TEXT]` | Record what you chose at a gate, under the id the gate showed. The Coordinator runs it when you pick an option. Option 1 at the cost gate lets a held dispatch proceed once. |
 | | `metaensemble relaunch <alias> [--full]` | Print the relaunch context for an Executor without dispatching. |
 | Recovery and continuity | `metaensemble reconcile [--older-than-minutes N] [--dry-run]` | Close the records of the dispatches still pending. Each is recorded as `unknown`, with the report of its last stop when it had one: your word that it is over does not show how it ended. Use it after a `kill -9` or a crash, and before a destructive teardown. Without it, the same happens at the first session you start in the project once a record is seven days old. |
 | | `metaensemble backup [<path>] [-o <dir>] [--list]` | Take a snapshot of the project's Ledger through SQLite's own backup interface, compare it with the Ledger, and prove it restores. `--list` shows the snapshots you have. |
@@ -400,6 +401,38 @@ You pick a number. *Window-pressure* escalations are especially
 important because they affect what your remaining session budget
 pays for — spending the last 20% of the window on a single dispatch
 trades away several smaller ones later in the same window.
+
+**Three things are held whatever they cost.** A dispatch over the
+run-size hard limit. Work that cannot be undone: a Manifest says so
+with `constraints.irreversible: true`, and a dispatch whose
+instructions mention a phrase on your `irreversible_actions` list
+(`git push`, `rm -rf`, `drop table` and a few more by default) is
+held too. And a Manifest pattern that is still new: the same Role on
+the same Manifest `task` name is held until it has finished
+successfully twice, only flagged the third time, and proceeds quietly
+after that. The gate judges the dispatch. It does not see the
+commands an Executor goes on to run; Claude Code's own permission
+settings govern those.
+
+**Your choice is recorded, and option 1 takes effect.** Each surface
+ends with the command that records the choice, carrying the id of
+that dispatch. The Coordinator runs it for you:
+
+```
+metaensemble decide 0198c5e2-7f3a-7b1e-9d44-2a6f0c1e5b7a --gate cost --option 1 --note "needed today"
+```
+
+After option 1 the same dispatch, sent again unchanged in the same
+session, starts, and you are told which decision let it through. One
+choice lets one dispatch through. A changed prompt, model or Manifest
+is a different dispatch and is judged afresh. The reason of a held
+dispatch names every ground that holds it, and your approval covers
+those: if the gate has a further ground when the dispatch comes back,
+it asks again, and tells you which approval is on record and why it
+does not apply. `metaensemble ledger decisions` lists every choice: what the gate said, what was chosen,
+and whether it let through something the gate had held. The record
+shows that a choice was entered, not who entered it, so that list is
+where you check what was approved in your name.
 
 **Capacity is auto-calibrated from the runtime.** The percentages you
 see come from Claude Code's own `rate_limits` feed (5-hour and 7-day
@@ -479,6 +512,13 @@ Options:
   4. Split the work, dispatch the remediation as its own Task
 ```
 
+The surface names the Run and ends with the command that records your
+choice (`metaensemble decide <run id> --gate quality --option <1-4>`).
+Accepting the Deliverable as it is (option 1) is written to the Ledger
+as a choice that overrode the gate, with what the gate had found. The
+other three are recorded as choices too; recording one dispatches
+nothing by itself.
+
 Install the optional runners with `pip install "metaensemble[quality]"`.
 An axis whose tool is absent is reported as not run — the check becomes
 partial and says so, rather than failing closed or passing silently.
@@ -532,7 +572,7 @@ Three causes are likely:
 - The settings.json change happened mid-session and the runtime cached the previous configuration. Close the session and open a new one in the same project, then try again.
 
 **3. A dispatch is blocked with `PreToolUse:Agent hook error`.**
-This is the cost-gate BLOCK rendering as a generic error. The structured options are persisted to `<project>/.metaensemble/state/blocks/<session>-<ts>.json`. Read the most recent file there; it carries `reason`, `estimated_tokens`, `estimated_pct_of_window`, `state` (`block`), `default` (`paused`), and the three options the Coordinator can present. NOTIFY decisions write the same shape to `<project>/.metaensemble/state/notifies/` with `default: proceed`. To proceed past a BLOCK, either lower the threshold in `~/.metaensemble/budgets.yaml` / `<project>/.metaensemble/budgets.yaml`, or split the Manifest to reduce the per-Run budget.
+This is the cost-gate BLOCK rendering as a generic error. The structured options are persisted to `<project>/.metaensemble/state/blocks/<session>-<ts>.json`. Read the most recent file there; it carries `reason`, `estimated_tokens`, `estimated_pct_of_window`, `state` (`block`), `default` (`paused`), the four options the Coordinator can present, and `run_id`, the id a choice is recorded under. NOTIFY decisions write the same shape to `<project>/.metaensemble/state/notifies/` with `default: proceed`. To proceed past a BLOCK, choose option 1: `metaensemble decide <run_id> --gate cost --option 1`, then send the same dispatch again. Splitting the Manifest, or changing a threshold in `~/.metaensemble/budgets.yaml` / `<project>/.metaensemble/budgets.yaml`, are the other ways.
 
 **4. A Manifest fails validation with a YAML parser error.**
 The PreToolUse hook prints the specific failing line and column. The most common cause is a string containing `:`, `→`, `#`, or quotes left unquoted. Wrap the value in double quotes and retry. The Manifest authoring rules in `metaensemble/skills/metaensemble-protocol/SKILL.md` go through this in detail.

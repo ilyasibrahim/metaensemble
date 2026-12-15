@@ -350,7 +350,12 @@ def test_pre_task_notify_surfaces_structured_options(state_root):
     assert "Send the Manifest back for revision" in msg
     assert "Default: proceed" in msg
     # NOTIFY proceeds — it must not carry a native permission decision.
-    assert "hookSpecificOutput" not in payload
+    # What it does carry is the same surface for the Coordinator to read:
+    # `systemMessage` is shown to the person only.
+    specific = payload["hookSpecificOutput"]
+    assert "permissionDecision" not in specific
+    assert specific["hookEventName"] == "PreToolUse"
+    assert msg in specific["additionalContext"]
     # Sentinel for the Coordinator to surface.
     notifies_dir = state_root / "notifies"
     assert notifies_dir.exists()

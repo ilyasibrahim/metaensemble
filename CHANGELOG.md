@@ -10,9 +10,11 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 ## [0.4.0] — Unreleased
 
 Makes the framework fit to adopt. It now acts only where you adopted it,
-and its record says only what was observed. How work is dispatched does
-not change. A project adopted with an earlier version is moved over with
-`metaensemble migrate`, which snapshots the Ledger first and can be
+and its record says only what was observed. The cost gate's options take
+effect: a dispatch it holds proceeds when you choose to let it, and the
+Ledger records what you chose at a gate. How work is dispatched does not
+otherwise change. A project adopted with an earlier version is moved over
+with `metaensemble migrate`, which snapshots the Ledger first and can be
 undone.
 
 ### Upgrading
@@ -20,6 +22,7 @@ undone.
 1. `pip install --upgrade metaensemble`, then `metaensemble user-setup --layout=<the one you use>`. This regenerates the launcher and registers the hooks this version adds (`SessionEnd`, `SubagentStart`, `PostToolUseFailure`, and `SubagentHandback` under `PostToolUse`).
 2. In each project you adopted before: `metaensemble migrate --dry-run` to see what it would do, then `metaensemble migrate`. Until a project is migrated, nothing is recorded in it, and session start says so.
 3. `metaensemble doctor`. `C4` and `C14` list anything still waiting, and `C16` reports dispatch markers the earlier version left behind (`--fix` removes the dead ones).
+4. Expect the cost gate to ask where it used to stay silent, and to let through what it could never let through. A dispatch whose Manifest declares `constraints.irreversible: true`, or whose instructions mention `git push`, `rm -rf` or dropping a table, is held until you choose. A dispatch on a new Manifest pattern is held as before, and option 1 now lets it run. If you set `treat_first_run_of_pattern_as_block: false` to get past a block that nothing could lift, you can set it back. The `irreversible_actions` entries an earlier version wrote into your `budgets.yaml` never matched a dispatch. They are left as they are, and the new default entry is read alongside them; add a `Dispatch matching <regex>` line to choose your own phrases.
 
 Version 0.3.0 cannot read a migrated Ledger. To go back, run `metaensemble migrate --rollback` in each project before reinstalling 0.3.0.
 
@@ -65,6 +68,14 @@ Every change in behavior is listed here.
 - **The check runs where the files are:** against the project root, with the project's own tools first. It used to look the files up from the hook's folder and could find nothing to check.
 - **It covers the files the Run touched** when the Manifest declares no deliverables, and records "not checked", with the reason, for a Run it did not check.
 
+**What it asks you, and what it keeps of your answer**
+
+- **A dispatch the cost gate holds proceeds when you choose to let it.** The gate's first option, "Approve and proceed at current tier", had no effect: a held dispatch sent again was held again, every time, and the only way past was to edit `budgets.yaml` or reshape the Task. Now the gate gives each dispatch it holds or flags an id and ends its surface with the command that records your choice. After `metaensemble decide <id> --gate cost --option 1`, the same dispatch, sent again unchanged in the same session, starts once, and you are shown which decision let it through. A changed prompt, another model or other parameter, a changed Manifest, another Role or another session is a different dispatch and is judged afresh. The reason of a held dispatch names every ground that holds it, where before the first ground hid the others, and an approval covers the grounds it was given on: a dispatch the gate has a further ground to hold is held again and told which approval is on record and why it does not apply. One choice starts one dispatch.
+- **What you choose at a gate is written to the Ledger.** A `decisions` table holds, for each choice, the gate, the Run, what the gate had said, the option chosen, and whether the choice let through something the gate had held or flagged. `metaensemble ledger decisions` lists them and `standup` counts the day's. Accepting a flagged Deliverable as it is, which the quality gate's first option has always described as "log the override", is now logged. The record shows that a choice was entered, not who entered it: the Coordinator enters it on your word.
+- **A new Manifest pattern becomes familiar by running.** A dispatch naming a Manifest the Ledger had not seen was held, the surface said to pick option 1, and nothing could act on that. It never ran, so it never stopped being new: with default settings a project's first Manifest dispatch could not run at all. The `notify` stage the settings describe was never applied either. Now a pattern (a Role with a Manifest `task` name) is held until it has finished successfully `drop_to_notify_after_n_runs` times, only flagged until `drop_to_auto_after_n_runs`, and proceeds quietly after that. Only a Run recorded as `ok` counts; before, any Run did.
+- **Irreversible work is held.** With default settings nothing was ever held as irreversible. The default list named single commands and file writes (`Bash matching ...`, `Write to existing files`, `any non-localhost network call`), and the gate sees dispatches, not the commands an Executor goes on to run. Now a Manifest declares it with `constraints.irreversible: true`, and the default list is a `Dispatch matching` expression checked against what a dispatch asks for: its prompt and description, and its Manifest's task and acceptance criteria. A match is a reason to ask you, not proof, and option 1 lets the dispatch proceed. The gate still does not see single commands; Claude Code's own permission settings govern those.
+- **An `irreversible_actions` list from an earlier version is not left without a dispatch entry.** A list made up only of the three older forms is read as if it also held the default entry. `irreversible_actions: []` matches nothing. An entry that is not a valid expression holds every dispatch and is named in the reason, so a mistyped entry is heard of at the first dispatch.
+- **A gate's verdict reaches the Coordinator as well as you.** The deliverable check's verdict was shown to the person only, as one line and without its options, and the cost gate's notice likewise. Both now go to the person and to the Coordinator, with the four options and the Run's id. The summary at the end of a turn names the Run a verdict belongs to.
 **Continuity**
 
 - **A standing Executor is handed its history when it is dispatched again:** its recent Runs, how each ended and how far it was verified, and where each report is. The `SubagentStart` hook adds it through the runtime's own channel. A fresh Executor gets none.
@@ -75,6 +86,9 @@ Every change in behavior is listed here.
 
 - **`metaensemble migrate [project] [--dry-run | --rollback]`.** Reports first; snapshots the Ledger and proves the snapshot restores; brings the tables up to date and checks that every value is still there; writes the adoption record and an inventory of the Runs recorded so far; removes dead dispatch markers. Journaled, so an interrupted run is picked up where it stopped; if it cannot finish, the snapshot is put back. A second run changes nothing.
 - **`metaensemble backup` and `metaensemble restore`.** A snapshot goes through SQLite's backup interface, is compared with the Ledger table by table, and is restored in a scratch folder before it is reported as taken. A restore snapshots what it replaces and removes no pending Run. Both work while another process has the Ledger open for reading. If another process is in the middle of a write, they wait up to thirty seconds, then stop and leave the Ledger as it is.
+- **`metaensemble decide <id> --gate {cost|quality} --option {1..4} [--note TEXT]`.** Records what you chose at a gate under the id the gate showed. It takes the start of an id when that names one dispatch only.
+- **`metaensemble ledger decisions [--limit N]`.** What was chosen at the gates, newest first. A Ledger gains the `decisions` table the first time this version opens it.
+- **`constraints.irreversible` in a Manifest, and `Dispatch matching <regex>` entries in `irreversible_actions`.**
 - **`metaensemble ledger export [-o FILE]`.** Every Run as JSON lines. Not a backup.
 - **`metaensemble doctor`: four checks.** `C14` lists state folders in places that never adopted the framework and projects waiting to be migrated, and changes nothing. `C15` checks the launcher. `C16` reports leftover dispatch markers. `C17` compares the runtime version recorded on your Runs with the tested one. `C2` names hook registrations this version adds that your settings lack, `C4` reports adoption, and the project checks answer for the project from any subfolder.
 - **`metaensemble projects` statuses:** adopted, needs adopt, needs migrate, stray state, not adopted.
@@ -107,6 +121,7 @@ Every change in behavior is listed here.
 ### Documentation
 
 - The README, architecture, glossary, user guide, deployment guide, performance contract, system card and security notes now describe what this version does. A Brief is described as what it is, an optional message format that nothing requires or records. Claims that the Ledger can be rebuilt from a second copy are removed.
+- The cost gate is described with its four options throughout; two passages said three. The passages that called approval and overrides "reserved for a future release" say what this version does. The documents no longer say that a `git push` command or a write to an existing file is intercepted: the gate judges dispatches.
 - The calibration figures are stated as measured on 0.3.0 and not re-run.
 - The system card lists what was observed on the runtime and what is handled from its documentation without having been observed live.
 - The security notes state that adopting a project means trusting its `.metaensemble/`, and that the deliverable check executes the project's test suite.

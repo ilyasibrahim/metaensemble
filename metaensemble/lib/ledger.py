@@ -194,6 +194,95 @@ class Run:
 _RUN_COLUMNS: tuple[str, ...] = tuple(f.name for f in fields(Run))
 
 
+# --- Decisions ------------------------------------------------------------
+#
+# A gate brings a matter to the Principal with four numbered options. A
+# Decision records which one was chosen. The numbers are the ones shown on the
+# gate's own surface, so the two tables below and the option lists in
+# `hooks/pre_task.py` and `lib/quality_gate.py` must stay in step.
+
+GATE_COST = "cost"        # raised before a dispatch starts
+GATE_QUALITY = "quality"  # raised on a Deliverable, after its Run
+
+CHOICE_PROCEED = "proceed"          # cost 1: let it run at the proposed level
+CHOICE_DROP_TIER = "drop_tier"      # cost 2: run it at a lower model tier
+CHOICE_REVISE = "revise"            # cost 4: send the Manifest back
+CHOICE_ACCEPT = "accept"            # quality 1: take the Deliverable as it is
+CHOICE_PEER_REVIEW = "peer_review"  # quality 2: have another Role check it
+CHOICE_REDISPATCH = "redispatch"    # quality 3: dispatch again with the findings
+CHOICE_SPLIT = "split"              # cost 3 and quality 4: split the work
+
+DECISION_CHOICES: dict[str, dict[int, str]] = {
+    GATE_COST: {1: CHOICE_PROCEED, 2: CHOICE_DROP_TIER, 3: CHOICE_SPLIT, 4: CHOICE_REVISE},
+    GATE_QUALITY: {1: CHOICE_ACCEPT, 2: CHOICE_PEER_REVIEW, 3: CHOICE_REDISPATCH, 4: CHOICE_SPLIT},
+}
+DECISION_GATE_STATES = frozenset({"notify", "block"})
+
+
+def decision_overrides(gate: str, choice: str, gate_state: str) -> bool:
+    """True when the choice let through what the gate had held or flagged.
+
+    Cost: letting a held dispatch proceed. A dispatch the gate only flagged
+    proceeds by default, so letting it proceed overrides nothing. Quality:
+    accepting a flagged Deliverable as it is.
+    """
+    if gate == GATE_COST:
+        return choice == CHOICE_PROCEED and gate_state == "block"
+    return choice == CHOICE_ACCEPT
+
+
+@dataclass(frozen=True)
+class Decision:
+    """One choice the Principal made at a gate. Written once."""
+
+    decision_id: str
+    decided_ts: str
+    gate: str
+    run_id: str
+    option_id: int
+    choice: str
+    gate_state: str
+    gate_reason: str | None = None
+    overrode_gate: int = 0
+    session_id: str | None = None
+    task_id: str | None = None
+    manifest_id: str | None = None
+    role_id: str | None = None
+    note: str | None = None
+    writer_version: str | None = None
+
+
+_DECISION_COLUMNS: tuple[str, ...] = tuple(f.name for f in fields(Decision))
+
+
+def _validate_decision_for_persistence(decision: Decision) -> None:
+    """Refuse a Decision row that does not say what a gate surface offered."""
+    errors: list[str] = []
+    for name in ("decision_id", "decided_ts", "run_id"):
+        value = getattr(decision, name)
+        if not isinstance(value, str) or not value.strip():
+            errors.append(f"{name} must be a non-empty string")
+    choices = DECISION_CHOICES.get(decision.gate)
+    if choices is None:
+        errors.append(f"gate must be one of {sorted(DECISION_CHOICES)}, got {decision.gate!r}")
+    elif choices.get(decision.option_id) != decision.choice:
+        errors.append(
+            f"option {decision.option_id!r} of the {decision.gate} gate is "
+            f"{choices.get(decision.option_id)!r}, not {decision.choice!r}"
+        )
+    if decision.gate_state not in DECISION_GATE_STATES:
+        errors.append(
+            f"gate_state must be one of {sorted(DECISION_GATE_STATES)}, got {decision.gate_state!r}: "
+            "a gate that raised nothing asked for no decision"
+        )
+    elif choices is not None and decision.overrode_gate != int(
+        decision_overrides(decision.gate, decision.choice, decision.gate_state)
+    ):
+        errors.append("overrode_gate does not follow from the gate, the choice and the gate's state")
+    if errors:
+        raise ValueError("invalid Decision for Ledger persistence: " + "; ".join(errors))
+
+
 def _parse_iso_datetime(raw: object) -> datetime | None:
     if not isinstance(raw, str):
         return None
@@ -455,7 +544,7 @@ def _decode(cls, row: sqlite3.Row):
     return cls(**{key: row[key] for key in row.keys() if key in names})
 
 
-_REQUIRED_TABLES = ("roles", "executors", "tasks", "runs")
+_REQUIRED_TABLES = ("roles", "executors", "tasks", "runs", "decisions")
 _CREATE_INDEX = re.compile(r"CREATE\s+INDEX\s+IF\s+NOT\s+EXISTS\s+(\w+)", re.IGNORECASE)
 
 
@@ -782,6 +871,20 @@ class Ledger:
             )
             return cur.rowcount == 1
 
+    def append_decision(self, decision: Decision) -> bool:
+        """Append a Decision, idempotently by decision_id. Written once, like a Run."""
+        _validate_decision_for_persistence(decision)
+        placeholders = ", ".join("?" for _ in _DECISION_COLUMNS)
+        with self.transaction() as conn:
+            cur = conn.execute(
+                # The column names are the `Decision` dataclass's own field
+                # names and every value is bound. Not an injection surface.
+                f"INSERT INTO decisions ({', '.join(_DECISION_COLUMNS)}) VALUES ({placeholders}) "  # nosec B608
+                "ON CONFLICT(decision_id) DO NOTHING",
+                tuple(getattr(decision, name) for name in _DECISION_COLUMNS),
+            )
+            return cur.rowcount == 1
+
     def upsert_executor(self, executor: Executor) -> None:
         """Insert or update an Executor by executor_id."""
         with self.transaction() as conn:
@@ -870,6 +973,54 @@ class Ledger:
                 (limit,),
             ).fetchall()
         return [_decode(Run, row) for row in rows]
+
+    def get_run(self, run_id: str) -> Run | None:
+        """O(log N) using the runs primary key."""
+        row = self._conn.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
+        return _decode(Run, row) if row else None
+
+    def find_run_ids(self, prefix: str, limit: int = 5) -> list[str]:
+        """Run ids that start with `prefix`, oldest first. A range scan on the
+        runs primary key: O(log N + K), K = limit."""
+        rows = self._conn.execute(
+            "SELECT run_id FROM runs WHERE run_id >= ? AND run_id < ? ORDER BY run_id LIMIT ?",
+            (prefix, prefix + "\uffff", limit),
+        ).fetchall()
+        return [row["run_id"] for row in rows]
+
+    def get_decisions_for_run(self, run_id: str) -> list[Decision]:
+        """O(log N + K) using idx_decisions_run. Oldest first."""
+        rows = self._conn.execute(
+            "SELECT * FROM decisions WHERE run_id = ? ORDER BY decided_ts, decision_id",
+            (run_id,),
+        ).fetchall()
+        return [_decode(Decision, row) for row in rows]
+
+    def latest_decision(self, run_id: str, gate: str) -> Decision | None:
+        """The last Decision recorded for this Run at this gate, or None."""
+        row = self._conn.execute(
+            "SELECT * FROM decisions WHERE run_id = ? AND gate = ? "
+            "ORDER BY decided_ts DESC, decision_id DESC LIMIT 1",
+            (run_id, gate),
+        ).fetchone()
+        return _decode(Decision, row) if row else None
+
+    def get_recent_decisions(
+        self, limit: int = 20, since: datetime | None = None
+    ) -> list[Decision]:
+        """O(log N + K) using idx_decisions_ts. Newest first, K = limit."""
+        if since is not None:
+            rows = self._conn.execute(
+                "SELECT * FROM decisions WHERE decided_ts >= ? "
+                "ORDER BY decided_ts DESC, decision_id DESC LIMIT ?",
+                (since.isoformat(), limit),
+            ).fetchall()
+        else:
+            rows = self._conn.execute(
+                "SELECT * FROM decisions ORDER BY decided_ts DESC, decision_id DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        return [_decode(Decision, row) for row in rows]
 
     def get_runs_by_executor(self, executor_id: str, limit: int = 50) -> list[Run]:
         """O(log N + K) using idx_runs_executor."""
@@ -1071,13 +1222,19 @@ class Ledger:
         return related
 
     def count_pattern_runs(self, role_id: str, task_type: str) -> int:
-        """O(K) bounded by runs for role/task pattern via indexed joins."""
+        """How many Runs of this Role on this task type ended `ok`.
+
+        The cost gate reads this to tell whether a Manifest pattern is still
+        new. A Run that failed, or whose end was not seen, does not make a
+        pattern familiar. O(K) bounded by runs for role/task pattern via
+        indexed joins.
+        """
         row = self._conn.execute(
             """
             SELECT COUNT(*) AS cnt FROM runs r
             INNER JOIN tasks t ON t.task_id = r.task_id
             INNER JOIN executors e ON e.executor_id = r.executor_id
-            WHERE e.role_id = ? AND t.task_type = ?
+            WHERE e.role_id = ? AND t.task_type = ? AND r.outcome = 'ok'
             """,
             (role_id, task_type),
         ).fetchone()

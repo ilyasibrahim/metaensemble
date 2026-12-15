@@ -157,7 +157,7 @@ The fundamental scarce resource. MetaEnsemble's PreToolUse hook reads the live w
 **Location:** `metaensemble/hooks/pre_task.py`, `metaensemble/lib/cost_gate.py`, `~/.metaensemble/budgets.yaml`
 **Analog:** SRE error-budget gate, AWS Budget alarms, K8s admission webhook.
 
-A two-axis escalation pattern (auto / notify / block) on every dispatch. *Axis 1 — run size* compares the dispatch's estimated tokens to the window capacity. *Axis 2 — window headroom* compares the remaining percentage of the window to a warn and a block threshold. The final state is the worst of the two axes. Irreversible actions and novel Manifest patterns are independent hard-blocks on top. The Coordinator checks the window state proactively before composing a dispatch and brings the Principal in *before* invoking Agent when an escalation is likely, so the Principal sees plain-English options rather than a hook-error rendering. See ARCHITECTURE §9.
+A two-axis escalation pattern (auto / notify / block) on every dispatch. *Axis 1 — run size* compares the dispatch's estimated tokens to the window capacity. *Axis 2 — window headroom* compares the remaining percentage of the window to a warn and a block threshold. The final state is the worst of the two axes. Irreversible work and novel Manifest patterns are independent hard-blocks on top: a Manifest declares irreversible work with `constraints.irreversible: true`, or the dispatch's instructions match the project's `irreversible_actions` list, and a pattern (a Role with a Manifest `task` name) stops being novel by finishing successfully. A held dispatch proceeds when the Principal chooses option 1 (see *Decision*). The Coordinator checks the window state proactively before composing a dispatch and brings the Principal in *before* invoking Agent when an escalation is likely, so the Principal sees plain-English options rather than a hook-error rendering. See ARCHITECTURE §9.
 
 ### Runtime rate-limit feed
 **Shape:** JSON payload Claude Code v2.1.80+ pipes to the configured statusline script on every refresh.
@@ -252,7 +252,7 @@ Invocation path for the `metaensemble` CLI from hooks and slash commands. Pins o
 **Shape:** JSON file at `<project>/.metaensemble/state/blocks/<session>-<ts>.json`.
 **Analog:** Outbox pattern, sidecar file.
 
-Persisted record of a cost-gate BLOCK decision. Carries `reason`, `estimated_tokens`, `estimated_pct_of_window`, `manifest_id`, `state` (`block`), the four structured options (`approve at current tier`, `drop tier and retry`, `split into smaller Manifests`, `send the Manifest back for revision`), and `default: paused`. The primary delivery channel is the runtime's native permission surface — the block emits `hookSpecificOutput.permissionDecision: "deny"` with the full decision surface as the reason, so the options reach the Coordinator inline. The sentinel remains the machine-readable record and the recovery path when a runtime's denial rendering loses the text.
+Persisted record of a cost-gate BLOCK decision. Carries `reason`, `estimated_tokens`, `estimated_pct_of_window`, `manifest_id`, `state` (`block`), the four structured options (`approve at current tier`, `drop tier and retry`, `split into smaller Manifests`, `send the Manifest back for revision`), `default: paused`, and what a later choice is matched by: `run_id` (the id the dispatch's Run will carry), `causes` (each ground it is held on), `role_id`, and fingerprints of the prompt, the call's other parameters and the Manifest file. A record whose dispatch went ahead on the Principal's choice is moved to `blocks/used/`. The primary delivery channel is the runtime's native permission surface — the block emits `hookSpecificOutput.permissionDecision: "deny"` with the full decision surface as the reason, so the options reach the Coordinator inline. The sentinel remains the machine-readable record and the recovery path when a runtime's denial rendering loses the text.
 
 ### NOTIFY sentinel
 **Shape:** JSON file at `<project>/.metaensemble/state/notifies/<session>-<ts>.json`.
@@ -269,6 +269,12 @@ A finished Run is checked across five axes: *correctness*, *security*, *maintain
 Each axis reports one of four statuses: `passed`, `failed`, `not_run` (the tool is missing, there was nothing for it to check, or it could not finish) or `disabled` (turned off in `quality.yaml`). The Run's `verified_state` follows from them: `verified` only when every enabled axis ran and passed, `failed` when an axis ran and did not pass, `partial` when nothing failed and some axes did not run, `not_run` when none ran. A Run that did not finish with a reported success is recorded as not checked, with the reason. "Not run" is never reported as a pass.
 
 Worst axis sets the gate state (AUTO / NOTIFY / BLOCK); on NOTIFY or BLOCK the Coordinator surfaces a four-option Principal surface (`accept`, `peer review`, `re-dispatch with stricter`, `split`). Thresholds anchor to industry-standard sources documented in `metaensemble/config/quality.example.yaml`.
+
+### Decision
+**Shape:** A row in the Ledger's `decisions` table, written by `metaensemble decide <id> --gate {cost|quality} --option {1..4}`.
+**Analog:** A sign-off or a waiver in a change log.
+
+What the Principal chose when a gate brought a matter to them: which gate, the Run concerned, what the gate had said, the option chosen, and whether the choice let through something the gate had held or flagged (`overrode_gate`). At the cost gate, option 1 lets a held dispatch proceed once, when it is sent again unchanged. At the quality gate, option 1 accepts a flagged Deliverable as it is. A Decision is written once and changes no Run. The record shows that a choice was entered, not who entered it: the Coordinator enters it on the Principal's word. `metaensemble ledger decisions` lists them.
 
 ### Extras (Manifest)
 **Shape:** Open-shape `extras: {}` map at the top level of a Manifest.

@@ -108,6 +108,7 @@ def render() -> str:
     since_24h = datetime.now(timezone.utc) - timedelta(hours=24)
     since_7d = datetime.now(timezone.utc) - timedelta(days=7)
     recent_24h = ledger.get_recent_runs(limit=500, since=since_24h)
+    decisions_24h = ledger.get_recent_decisions(limit=500, since=since_24h)
     active = ledger.get_active_executors(since=since_7d, limit=200)
 
     # Top burners over the last 24h (Ledger-only — these are dispatched
@@ -171,6 +172,13 @@ def render() -> str:
         lines.append(f"  - By outcome: {outcome_mix(recent_24h)}")
     if still_pending:
         lines.append(f"- Pending: {still_pending}")
+    if decisions_24h:
+        over = sum(1 for d in decisions_24h if d.overrode_gate)
+        lines.append(
+            f"- Decisions recorded: {len(decisions_24h)}"
+            + (f" ({over} let through what a gate had held or flagged)" if over else "")
+            + "; `ledger decisions` lists them"
+        )
     lines.append(f"- Distinct Executors active: {len({r.executor_id for r in recent_24h})}")
     if top_burners:
         marked = any(executor_id in at_a_floor for executor_id, _ in top_burners)

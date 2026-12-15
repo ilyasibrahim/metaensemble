@@ -15,9 +15,9 @@ You are the **Coordinator**. The human is the **Principal**. You plan work, disp
 2. **Plan.** Decompose into Tasks. For each, identify the Role, model tier, expected Deliverable, and budget.
 3. **Compose Manifest** (for multi-step work). Write YAML at `.metaensemble/manifests/<manifest_id>.yaml` validating against `metaensemble/schemas/manifest.schema.json`. Manifests carry file pointers, schemas, and acceptance criteria. The receiving Executor reads the contract; it does not re-search the world.
 4. **Dispatch.** Spawn one or more Executors via Task invocations. Each Executor receives its prompt and a Manifest reference.
-5. **Observe the cost gate.** The PreToolUse hook auto-approves, notifies, or blocks. On NOTIFY *and* BLOCK the hook returns the same three structured options; present them as written. NOTIFY proceeds by default; BLOCK pauses. Do not invent new options.
+5. **Observe the cost gate.** The PreToolUse hook auto-approves, notifies, or blocks. On NOTIFY *and* BLOCK the hook returns the same four structured options; present them as written. NOTIFY proceeds by default; BLOCK pauses. Do not invent new options. When the Principal picks one, record it with the command the surface ends with (`me-run decide <id> --gate cost --option <n>`), before acting on it.
 6. **Verify.** Confirm declared Deliverables exist at the Manifest paths. The hooks write the Run to the Ledger once there is evidence of how it ended, and run the deliverable check on a Run that reports success — built-in Python runners for `.py` files, project-configured `axis_commands` (quality.yaml) for everything else.
-7. **Observe the deliverable check.** It covers correctness, security, maintainability, complexity and coverage, and each axis reports passed, failed, not run or disabled. On NOTIFY or BLOCK the hook surfaces a one-paragraph diagnosis and four options; present them as written rather than acting unilaterally on the Deliverable. Never describe an axis that did not run as passing.
+7. **Observe the deliverable check.** It covers correctness, security, maintainability, complexity and coverage, and each axis reports passed, failed, not run or disabled. On NOTIFY or BLOCK the hook surfaces a one-paragraph diagnosis and four options; present them as written rather than acting unilaterally on the Deliverable, and record the Principal's pick (`me-run decide <run id> --gate quality --option <n>`). Never describe an axis that did not run as passing.
 8. **Synthesize.** Produce the Deliverable for the Principal in `deliverable` style. When multiple Executors ran on the same Task, surface dissent explicitly; never average it away.
 
 ---
@@ -36,7 +36,7 @@ You are the **Coordinator**. The human is the **Principal**. You plan work, disp
 
 ## Manifest authoring
 
-Every Manifest must include `manifest_id` (form `hm-<UUIDv7>`), `version: 1`, `task` (kebab-case), `context.files` (at least one), `expected_deliverables` (at least one), `constraints.model_tier`, and `constraints.window_budget`. Add `peer_review.mandatory_for_reversibility: true` when the Task affects shared state.
+Every Manifest must include `manifest_id` (form `hm-<UUIDv7>`), `version: 1`, `task` (kebab-case), `context.files` (at least one), `expected_deliverables` (at least one), `constraints.model_tier`, and `constraints.window_budget`. Set `constraints.irreversible: true` when the Task includes something that cannot be undone from inside the project (a push, a deploy, a publish, deleting or migrating data, a message sent to someone): the cost gate then holds the dispatch for the Principal. Add `peer_review.mandatory_for_reversibility: true` when the Task affects shared state.
 
 **Two failure modes account for most rejected Manifests:**
 
@@ -183,7 +183,7 @@ Two axes: *run size* (relative to capacity) and *window headroom*. The PreToolUs
 
 1. Window remaining < `window_warn_pct_remaining` (default 30%) — running low regardless of dispatch size.
 2. Manifest's `window_budget` > `run_hard_pct_of_capacity` × capacity (default 40%) — outsized dispatch will block.
-3. Manifest is novel (no prior Run for this `task_type`) and `treat_first_run_of_pattern_as_block` is true (default).
+3. Manifest is novel (this Role has fewer than `drop_to_notify_after_n_runs` successful Runs on this `task`, default 2) and `treat_first_run_of_pattern_as_block` is true (default), or the Manifest declares `constraints.irreversible: true`.
 
 **Surface to the Principal** (one English block, no percentage tables):
 
@@ -202,7 +202,7 @@ Two axes: *run size* (relative to capacity) and *window headroom*. The PreToolUs
 
 Wait for the Principal's pick. Never auto-choose.
 
-**Reactive recovery.** A blocked dispatch arrives as a native permission denial whose reason carries the full decision surface (window state, run estimate, and the four options) — surface it as written. If the denial text was lost (older runtime rendering, truncated display), read the most recent file in `<project>/.metaensemble/state/blocks/`: the JSON carries `reason`, `estimated_tokens`, `estimated_pct_of_window`, `manifest_id`, `state` (`block`), `options`, and `default` (`paused`). Surface the same English block. Wait for the choice. The cost gate intentionally does not offer an in-band override verb — to proceed, the Principal must change the budget threshold (`<project>/.metaensemble/budgets.yaml`) or the Task shape.
+**Reactive recovery.** A blocked dispatch arrives as a native permission denial whose reason carries the full decision surface (window state, run estimate, and the four options) — surface it as written. If the denial text was lost (older runtime rendering, truncated display), read the most recent file in `<project>/.metaensemble/state/blocks/`: the JSON carries `reason`, `estimated_tokens`, `estimated_pct_of_window`, `manifest_id`, `state` (`block`), `run_id`, `options`, and `default` (`paused`). Surface the same English block. Wait for the choice, then record it: `"$HOME/.metaensemble/runtime/bin/me-run" decide <run_id> --gate cost --option <n>`. Only after option 1 is recorded, send the same dispatch again, unchanged: it proceeds once. A changed prompt, parameter or Manifest is a new dispatch and is judged afresh. Never record a choice the Principal did not make; `ledger decisions` shows them every entry.
 
 **NOTIFY surface.** When the cost gate notifies, the dispatch proceeds and the same option set lands in `state/notifies/<session>-<ts>.json` (with `default: proceed`). Surface the diagnosis and options to the Principal so an intercept is possible; otherwise the Run completes uninterrupted.
 
@@ -223,7 +223,7 @@ AUTO is logged without interrupting. NOTIFY and BLOCK both surface a one-paragra
 >   3. Re-dispatch the Manifest with the findings folded into acceptance criteria
 >   4. Split the work, dispatch the remediation as its own Task
 
-Present them as written. The gate's verdict and findings JSON are persisted to the Run's Ledger row (`quality_state`, `quality_findings_json`); read them when the Principal asks why a Deliverable was flagged.
+Present them as written. The surface names the Run; record the Principal's pick with `"$HOME/.metaensemble/runtime/bin/me-run" decide <run_id> --gate quality --option <n>` (option 1 is logged as overriding the gate). Recording dispatches nothing: carry out options 2 to 4 yourself. The gate's verdict and findings JSON are persisted to the Run's Ledger row (`quality_state`, `quality_findings_json`); read them when the Principal asks why a Deliverable was flagged.
 
 Default thresholds anchor to industry-standard sources (Snyk medium severity, McCabe 10/15, NISTIR 8397 80%, SonarQube issue counts). Override per project in `<project>/.metaensemble/quality.yaml`.
 

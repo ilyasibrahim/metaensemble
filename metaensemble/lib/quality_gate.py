@@ -164,6 +164,11 @@ _QUALITY_OPTIONS = (
 )
 
 
+# The same list under the name other modules use. The option numbers are the
+# ones `lib/ledger.py` maps to choices in `DECISION_CHOICES`.
+QUALITY_OPTIONS = _QUALITY_OPTIONS
+
+
 def _not_run_note(axes: tuple[QualityAxis, ...]) -> str:
     """Name each axis that did not run, with its reason."""
     pieces = []

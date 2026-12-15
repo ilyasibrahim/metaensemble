@@ -44,19 +44,34 @@ thresholds:
   # native data is available (e.g., before the first session refresh).
   window_capacity_tokens: 88000
 
-# Actions matched against the irreversible list always block, regardless
-# of cost, and trigger mandatory peer review per ARCHITECTURE §11.
-# Patterns are matched conservatively; when in doubt, the gate blocks.
+# Irreversible work is held for the Principal whatever it costs, and
+# calls for peer review per ARCHITECTURE §11. The gate judges a dispatch,
+# not the commands an Executor goes on to run. A dispatch counts as
+# irreversible when its Manifest says so (`constraints.irreversible: true`)
+# or when what it asks for matches an entry below.
+#
+# `Dispatch matching <regex>` is matched, ignoring case, against the
+# dispatch's prompt and description and its Manifest's task and acceptance
+# criteria. Any other entry is matched as a plain phrase. A match is a
+# reason to ask the Principal, not proof: the Principal can let it proceed.
+#
+# Entries written for earlier versions ("Write to existing files",
+# "Bash matching ...", "any non-localhost network call") described single
+# commands and writes. They are still read and never match a dispatch. A
+# list that holds only such entries is read as if it also held the entry
+# below, so a project adopted earlier is not left with none. An entry that
+# is not a valid expression holds every dispatch and is named in the
+# reason. `irreversible_actions: []` matches nothing.
 irreversible_actions:
-  - "Write to existing files"
-  - "Bash matching git push|rm |DROP |DELETE "
-  - "any non-localhost network call"
+  - "Dispatch matching git push|force-push|force push|rm -rf|drop table|drop database|truncate table"
 
-# Novelty escalation: the first time the Ledger sees a new Manifest
-# pattern, the gate blocks for Principal review. After the configured
-# number of successful Runs, the pattern de-escalates to notify, then
-# auto. Set `treat_first_run_of_pattern_as_block` to false to disable
-# the novelty escalation entirely.
+# Novelty: a Manifest pattern is a Role together with a Manifest's `task`
+# name. The gate holds a pattern for the Principal until it has finished
+# successfully `drop_to_notify_after_n_runs` times, only flags it until
+# `drop_to_auto_after_n_runs`, and lets it proceed quietly after that. A
+# held dispatch runs when the Principal lets it (option 1), which is how a
+# pattern becomes familiar. Set `treat_first_run_of_pattern_as_block` to
+# false to switch this off.
 novelty:
   treat_first_run_of_pattern_as_block: true
   drop_to_notify_after_n_runs: 2

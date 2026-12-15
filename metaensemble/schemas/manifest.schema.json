@@ -78,7 +78,11 @@
       "additionalProperties": false,
       "properties": {
         "model_tier": { "type": "string", "enum": ["opus", "sonnet", "haiku"] },
-        "window_budget": { "type": "integer", "minimum": 1 }
+        "window_budget": { "type": "integer", "minimum": 1 },
+        "irreversible": {
+          "type": "boolean",
+          "description": "True when the Task includes something that cannot be undone from inside the project: a push, a deploy, a publish, deleting or migrating data, a message sent to someone. The cost gate then holds the dispatch for the Principal, whatever it costs."
+        }
       }
     },
     "acceptance": {

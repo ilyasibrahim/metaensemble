@@ -367,6 +367,44 @@ def cmd_reconcile(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_decide(args: argparse.Namespace) -> int:
+    """Record what the Principal chose at a gate.
+
+    The cost gate holds or flags a dispatch; the quality gate flags a
+    Deliverable. Each shows four numbered options and the id to name here.
+    The choice is written to the Ledger once. Choosing option 1 for a
+    dispatch the cost gate holds lets that same dispatch proceed, once,
+    when it is sent again unchanged. The record cannot show who entered
+    the choice: the Coordinator enters it on the Principal's word.
+    """
+    from metaensemble.hooks._common import db_path, migration_sql, state_dir
+    from metaensemble.lib.decisions import (
+        DecisionError,
+        describe,
+        record_cost_decision,
+        record_quality_decision,
+    )
+    from metaensemble.lib.ledger import GATE_COST, Ledger
+
+    ledger = Ledger(db_path=db_path())
+    try:
+        ledger.initialize(migration_sql())
+        if args.gate == GATE_COST:
+            decision, follow = record_cost_decision(
+                ledger, state_dir(), args.run, args.option, args.note)
+        else:
+            decision, follow = record_quality_decision(ledger, args.run, args.option, args.note)
+    except DecisionError as exc:
+        print(f"decide: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        ledger.close()
+    over = " This lets through what the gate had held or flagged." if decision.overrode_gate else ""
+    print(f"Recorded for `{decision.run_id}` at the {decision.gate} gate: option {describe(decision)}.{over}")
+    print(follow)
+    return 0
+
+
 def _snapshot_before_upgrade(command: str, project: Path) -> bool:
     """Snapshot a Ledger this version is about to bring up to date.
 
@@ -1507,6 +1545,21 @@ def main(argv: list[str] | None = None) -> int:
         help="Report which records would be closed without writing to the Ledger.",
     )
     p_reconcile.set_defaults(func=cmd_reconcile)
+
+    p_decide = sub.add_parser(
+        "decide",
+        help="Record what the Principal chose at the cost gate or the quality gate",
+    )
+    p_decide.add_argument(
+        "run",
+        help="The id the gate showed: of the dispatch it held or flagged, or of the Run "
+             "whose Deliverable it flagged. The start of the id is enough if it is unambiguous.",
+    )
+    p_decide.add_argument("--gate", required=True, choices=("cost", "quality"))
+    p_decide.add_argument("--option", required=True, type=int, choices=(1, 2, 3, 4),
+                          help="The number of the option the Principal chose.")
+    p_decide.add_argument("--note", default=None, help="A few words on why, kept with the record.")
+    p_decide.set_defaults(func=cmd_decide)
 
     p_migrate = sub.add_parser(
         "migrate",

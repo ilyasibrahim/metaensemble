@@ -11,6 +11,7 @@ Usage:
     python -m metaensemble.tools.ledger by-executor <executor_id_or_alias> [--limit N]
     python -m metaensemble.tools.ledger by-task <task_id> [--limit N]
     python -m metaensemble.tools.ledger window <window_id>
+    python -m metaensemble.tools.ledger decisions [--limit N]
     python -m metaensemble.tools.ledger export [-o FILE]
 """
 from __future__ import annotations
@@ -37,6 +38,7 @@ from metaensemble.lib.continuity import (  # noqa: E402
     token_caveat,
     tokens_mark,
 )
+from metaensemble.lib.decisions import format_decisions  # noqa: E402
 from metaensemble.lib.ledger import ESTIMATE, FLOOR, Ledger, Run, tokens_are  # noqa: E402
 
 
@@ -117,6 +119,12 @@ def _cmd_window(ledger: Ledger, args) -> str:
     return "\n".join(lines)
 
 
+def _cmd_decisions(ledger: Ledger, args) -> str:
+    """What the Principal chose at the gates, newest first."""
+    decisions = ledger.get_recent_decisions(limit=args.limit)
+    return f"## Decisions (limit {args.limit})\n\n" + format_decisions(decisions)
+
+
 def _cmd_export(ledger: Ledger, args) -> str:
     """Write every Run as one JSON object per line.
 
@@ -154,6 +162,10 @@ def main(argv: list[str] | None = None) -> int:
     p_window = sub.add_parser("window", help="Window-bucket aggregate burn")
     p_window.add_argument("window")
     p_window.set_defaults(func=_cmd_window)
+
+    p_decisions = sub.add_parser("decisions", help="What the Principal chose at the cost gate and the quality gate")
+    p_decisions.add_argument("--limit", type=int, default=20)
+    p_decisions.set_defaults(func=_cmd_decisions)
 
     p_export = sub.add_parser("export", help="Write every Run as JSON lines (not a backup; see `metaensemble backup`)")
     p_export.add_argument("-o", "--output", default=None, help="File to write (default: standard output)")

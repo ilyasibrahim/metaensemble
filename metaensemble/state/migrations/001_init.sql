@@ -71,3 +71,30 @@ CREATE INDEX IF NOT EXISTS idx_executors_last_seen ON executors(last_seen_ts);
 CREATE INDEX IF NOT EXISTS idx_executors_role      ON executors(role_id);
 CREATE INDEX IF NOT EXISTS idx_tasks_status        ON tasks(status);
 CREATE INDEX IF NOT EXISTS idx_tasks_parent        ON tasks(parent_task_id);
+
+-- Decisions: what the Principal chose when a gate brought a dispatch or a
+-- Deliverable to them. Append-only, like runs: a row is written once and
+-- never changed. `run_id` is the Run decided on. For a dispatch the cost gate
+-- held, it is the id kept for that dispatch: the Run row carries the same id
+-- if the dispatch then runs, and no Run row exists if it never does.
+CREATE TABLE IF NOT EXISTS decisions (
+  decision_id    TEXT PRIMARY KEY,
+  decided_ts     TEXT NOT NULL,
+  gate           TEXT NOT NULL CHECK (gate IN ('cost', 'quality')),
+  run_id         TEXT NOT NULL,
+  option_id      INTEGER NOT NULL CHECK (option_id BETWEEN 1 AND 4),
+  choice         TEXT NOT NULL,   -- cost: proceed | drop_tier | split | revise
+                                  -- quality: accept | peer_review | redispatch | split
+  gate_state     TEXT NOT NULL CHECK (gate_state IN ('notify', 'block')),
+  gate_reason    TEXT,            -- what the gate said when it raised the matter
+  overrode_gate  INTEGER NOT NULL CHECK (overrode_gate IN (0, 1)),
+  session_id     TEXT,
+  task_id        TEXT,
+  manifest_id    TEXT,
+  role_id        TEXT,
+  note           TEXT,
+  writer_version TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_decisions_run ON decisions(run_id);
+CREATE INDEX IF NOT EXISTS idx_decisions_ts  ON decisions(decided_ts);

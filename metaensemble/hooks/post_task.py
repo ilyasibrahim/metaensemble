@@ -38,6 +38,7 @@ from metaensemble.hooks._common import (  # noqa: E402
     log_error,
     read_input,
 )
+from metaensemble.lib.decisions import quality_surface  # noqa: E402
 from metaensemble.lib.ledger import RUNTIME_COMPLETED, RUNTIME_FAILED  # noqa: E402
 from metaensemble.lib.lifecycle import (  # noqa: E402
     END_TOOL_FAILURE,
@@ -54,6 +55,7 @@ from metaensemble.lib.lifecycle import (  # noqa: E402
     session_pendings,
     write_run,
 )
+from metaensemble.lib.quality_gate import QUALITY_OPTIONS  # noqa: E402
 from metaensemble.lib.recording import coerce_to_text  # noqa: E402
 from metaensemble.lib.transcript import prompt_fingerprint, transcript_path_for_session  # noqa: E402
 
@@ -256,7 +258,22 @@ def _run() -> int:
         return 0
 
     if written is not None and written.gate_summary:
-        emit({"continue": True, "systemMessage": written.gate_summary})
+        # A summary is there only when the gate flagged the Deliverable. The
+        # Principal is shown the finding, the four options and how a choice
+        # is recorded (`systemMessage`). The Coordinator reads the same text
+        # (`additionalContext`), so it can act on the Principal's answer.
+        surface = quality_surface(written.run_id, written.gate_summary, QUALITY_OPTIONS)
+        emit({
+            "continue": True,
+            "systemMessage": surface,
+            "hookSpecificOutput": {
+                "hookEventName": "PostToolUse",
+                "additionalContext": (
+                    "The quality gate flagged this Run's Deliverable. "
+                    "The Principal was shown this:\n" + surface
+                ),
+            },
+        })
     else:
         emit({"continue": True})
     return 0

@@ -35,11 +35,41 @@ _DEFAULT_THRESHOLDS = {
     "window_capacity_tokens": 88_000,
 }
 
+# What the cost gate holds for the Principal whatever it costs. The gate
+# judges dispatches, so an entry describes what a dispatch asks for. Entries
+# written for earlier versions described single commands and file writes
+# ("Bash matching ...", "Write to existing files", "any non-localhost network
+# call"); they are still read, and they never match a dispatch.
 _DEFAULT_IRREVERSIBLE_ACTIONS = [
-    "Write to existing files",
-    r"Bash matching git push|rm |DROP |DELETE ",
-    "any non-localhost network call",
+    "Dispatch matching git push|force-push|force push|rm -rf|drop table|drop database|truncate table",
 ]
+
+
+def _describes_a_single_command(entry: str) -> bool:
+    """An entry in one of the forms earlier versions shipped."""
+    return entry.startswith("Bash matching ") or entry in (
+        "Write to existing files",
+        "any non-localhost network call",
+    )
+
+
+def _irreversible_actions_in_force(configured: Any) -> list[str]:
+    """The list the gate works from.
+
+    A project adopted with an earlier version has that version's three
+    entries in its own `budgets.yaml`. None of them can match a dispatch, so
+    a list made up only of such entries says nothing about dispatches, and
+    the default entry is added to it. An empty list is a choice: nothing is
+    matched. A key with no value is read as the default.
+    """
+    if configured is None:
+        return list(_DEFAULT_IRREVERSIBLE_ACTIONS)
+    if isinstance(configured, str):
+        configured = [configured]
+    entries = [str(e) for e in configured if e is not None]
+    if entries and all(_describes_a_single_command(e) for e in entries):
+        return entries + list(_DEFAULT_IRREVERSIBLE_ACTIONS)
+    return entries
 
 _DEFAULT_NOVELTY = {
     "treat_first_run_of_pattern_as_block": True,
@@ -171,7 +201,7 @@ def load_budget_config(
             thresholds.get("window_capacity_tokens",
                            _DEFAULT_THRESHOLDS["window_capacity_tokens"])
         ),
-        irreversible_actions=list(
+        irreversible_actions=_irreversible_actions_in_force(
             merged.get("irreversible_actions", _DEFAULT_IRREVERSIBLE_ACTIONS)
         ),
         novelty_block_first_run=bool(

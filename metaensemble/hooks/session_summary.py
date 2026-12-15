@@ -356,7 +356,9 @@ def _run() -> int:
             if dirs:
                 for written in settle_turn(dirs, session_id, payload.get("background_tasks")):
                     if written.gate_summary:
-                        gate_notes.append(written.gate_summary)
+                        # Flagged by the quality gate. The id is what a
+                        # choice is recorded against (`metaensemble decide`).
+                        gate_notes.append(f"{written.gate_summary} (Run `{written.run_id}`)")
 
         window_id = current_window_id()
         runtime_burn = get_runtime_burn(window_id=window_id)

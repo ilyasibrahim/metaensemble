@@ -646,7 +646,7 @@ def check_project_state() -> CheckResult:
             ),
         )
 
-    detail = f"{state_dir} present with all four Ledger tables."
+    detail = f"{state_dir} present with the Ledger's tables."
     try:
         from metaensemble.lib.migration import read_ledger_facts
         from metaensemble.lib.project import read_adoption
