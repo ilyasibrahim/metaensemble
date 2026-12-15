@@ -73,6 +73,7 @@ The evaluation harness exists at `evals/` and is documented in
 | Run recording on evidence | Foreground and background dispatches, fan-out in one session, a blocked stop, a handed-back report, a session that ends mid-Run, and a Run nobody saw end. A stop that nothing confirmed is followed through every way its record can be closed (the session ending, the horizon, `metaensemble reconcile`), with the runtime listing the agent at the same moment, a second later, six seconds later and not at all: none of them records a completion. The same is checked for a stop that another hook blocked when no later stop is seen, for a stop whose transcript cannot be read, and for an agent the runtime's list never showed. A token total that the dispatch result contradicts must come out as a floor. The Ledger is also given rows that say more than their evidence, and refuses them. Each dispatch is also replayed with its events duplicated, reordered and repeated after the write, and must give the same record. The event order and payload fields the hooks rely on were observed on Claude Code 2.1.334 and 2.1.337. | `metaensemble/tests/test_fit_to_adopt.py`, `test_agentid_lifecycle.py`, `test_reconcile.py` |
 | Snapshot, restore and migration | A snapshot keeps Runs still in the write-ahead log; restore returns every table; a migration is idempotent, resumes after an interruption at each step, puts the snapshot back when it cannot finish, and rolls back to the earlier shape. The round trip was also run against the released 0.3.0 package: after a rollback, 0.3.0 reads and appends to the Ledger. | `metaensemble/tests/test_migration.py` |
 | Continuity | A standing Executor is handed its history at dispatch; a fresh one is not; `relaunch` renders the recorded history. | `metaensemble/tests/test_fit_to_adopt.py`, `test_relaunch.py` |
+| The gates and the Principal's decisions | A dispatch the cost gate holds is given an id, and a choice is recorded against it. Option 1 lets the same dispatch through once: not a changed prompt, parameter or Manifest, not another session's, not a second time, and not when the gate has a further ground to hold it. When two callers reach for one approval, one gets it. A new Manifest pattern is held, then flagged, then quiet, as its Runs succeed. A dispatch whose Manifest declares the work irreversible, or whose instructions match the project's list, is held, and a list written for an earlier version still holds one. A dispatch that names a Manifest the hook cannot find is refused. The verdict on a flagged Deliverable is given with its four options, also for a Run that ran in the background, and a choice on it is recorded with what the check found. The Ledger refuses a decision that no gate offered. The guide's examples of each surface are compared, word for word, with what the hooks print. | `metaensemble/tests/test_decisions.py`, `test_cost_gate.py`, `test_hooks.py` |
 | Protocol enforcement (`fanout`/`consensus` N≥2) | Deterministic block in PreToolUse hook; 4 tests. | `metaensemble/tests/test_hooks.py::test_pre_task_rejects_fanout_one` and siblings |
 | Ledger field completeness (role version, model, tool_use, files_touched, deliverable_ref, cache tokens) | Schema migrations 002/003 + transcript walker + file-tool event hook + post-task hook wiring + schema-completeness tests. | `metaensemble/tests/test_ledger_schema_complete.py`, `metaensemble/tests/test_hooks.py::test_file_event_records_files_touched_for_post_task` |
 | Hook security invariants | Pattern + AST audit. | `metaensemble/tests/test_hook_security_invariants.py` |
@@ -295,6 +296,59 @@ times; and a Run recorded as `interrupted` may have gone on to finish.
 They are the rows with no `writer_version`, and `metaensemble migrate`
 lists them in `<project>/.metaensemble/legacy-runs.json`.
 
+### What the gates do and do not do
+
+The cost gate judges a dispatch before it starts, and the deliverable
+check judges what a finished Run delivered. Each brings a matter to the
+Principal with four options, and the Ledger records the choice. Eight
+limits follow.
+
+- **A decision's record does not say who entered it.** It says that a
+  choice was entered, when, and what the gate had said. The Coordinator
+  enters it on the Principal's word, and nothing in the record tells a
+  choice the Principal made from one the Coordinator entered unasked.
+  The Principal is shown which decision let a held dispatch through
+  each time one starts, and `metaensemble ledger decisions` lists every
+  choice.
+- **An approval is narrow, and it does not expire.** Option 1 lets one
+  dispatch through: the same session, Role, prompt, call parameters
+  (other than the `description`) and Manifest as the one that was held,
+  on the grounds the Principal was shown. It is used once. Until then
+  it stands for as long as the session does, unless another choice is
+  recorded for the same id.
+- **The cost gate judges dispatches, not commands.** It does not see
+  what an Executor goes on to run. A dispatch is held as irreversible
+  when its Manifest says so, or when its instructions match the list in
+  `budgets.yaml`. A match is a reason to ask and not proof: a dispatch
+  that mentions `git push` in order to forbid it is held too, and one
+  that asks for the same thing in other words is not.
+- **A flagged dispatch has already started** when the Principal reads
+  its notice. Only a held dispatch waits for a choice.
+- **Peer review of irreversible work is a rule of the Coordinator's
+  protocol.** No hook checks that a review took place.
+- **A new pattern is a Role with a Manifest's `task` name.** With the
+  default settings it is held until that pair has succeeded twice, and
+  flagged the time after. A project that gives each piece of work a
+  task name of its own is asked at almost every Manifest dispatch.
+  `treat_first_run_of_pattern_as_block: false` in `budgets.yaml`
+  switches this off.
+- **The verdict on a background Run is given once, to the Principal.**
+  It closes the summary of the turn the Run is recorded in, and the
+  Coordinator is not given it. It stays on the Run's row, and a choice
+  can be recorded for it later.
+- **A gate that fails does not hold.** If the hook fails while it judges
+  a dispatch, the dispatch proceeds, the Principal is told that the
+  cost gate was unavailable, and the failure is written to the
+  project's hook error log. An approval that cannot be read is no
+  approval: that dispatch stays held.
+
+A held dispatch approved and sent again, the notice of a flagged
+dispatch, and the verdict on a flagged Deliverable (for a dispatch the
+session waited on, and for one that ran in the background) were each
+observed on Claude Code 2.1.337 in non-interactive (print) mode, with
+the model entering the choice it was told to enter. A person choosing
+at the keyboard was not observed.
+
 ### Slash-command protocol enforcement
 
 The PreToolUse hook is the enforceable line for protocol violations
@@ -384,7 +438,7 @@ fixtures and baseline cells are present in the run.
 | A project adopted with an earlier version stops being recorded after an upgrade. | By design, until it is migrated: the Ledger is not changed without a snapshot. Session start says so in that project, `metaensemble doctor` (`C4`, `C14`) and `metaensemble projects` list such projects, and `metaensemble migrate` moves them. |
 | A copy of the Ledger loses Runs, or a migration damages it. | `metaensemble backup` and `migrate` snapshot through SQLite's backup interface, compare the snapshot with the Ledger table by table, and restore it in a scratch folder before relying on it. A migration that cannot finish puts the snapshot back. |
 | A runtime update changes the order or the fields of hook events. | A Run whose events do not carry what the hooks read is recorded as `unknown`. `metaensemble doctor` (`C17`) shows the runtime version behind recent Runs against the tested version. |
-| Schema migrations conflict with a third-party tool reading the SQLite file directly. | The 001–004 migrations are documented; a migration adds columns and keeps every existing value. A reader written against the 0.3.0 shape has to tolerate the added columns. |
+| Schema migrations conflict with a third-party tool reading the SQLite file directly. | The 001–004 migrations are documented; a migration adds columns and the `decisions` table and keeps every existing value. A reader written against the 0.3.0 shape has to tolerate both. |
 
 ## Reporting issues
 
