@@ -206,7 +206,7 @@ Options:
 Default: paused. Choose an option to proceed.
 ```
 
-You pick a number. The Coordinator records your choice in the Ledger and acts on it; it never chooses for you. Option 1 lets this same dispatch through, once: the Coordinator sends it again unchanged, and it starts. On NOTIFY the same options appear with `Default: proceed in a moment. Choose an option to intercept.` so the dispatch goes through unless you stop it.
+You pick a number. The Coordinator records your choice in the Ledger and acts on it; it never chooses for you. Option 1 lets this same dispatch through, once: the Coordinator sends it again unchanged, and it starts. On NOTIFY the same options appear with `Default: proceed. The dispatch has started; to change course, stop it and choose an option.` A flagged dispatch is not held: it starts as the notice appears.
 
 When the Executors are done, the Coordinator returns a Deliverable: a Markdown report in plain English describing what was done, what was decided, and what was discovered. You read it, decide whether to ship, and move on.
 
@@ -373,13 +373,15 @@ Coordinator dispatches without asking. You see no prompt; the
 Deliverable arrives when the work is done. This is the default for
 small reversible work, and it should be most of your sessions.
 
-**Notify and Block — both surface the same options.** When the
-Coordinator can see a threshold is about to be crossed, it pauses
-*before* invoking the dispatch and brings the situation to you in
-plain English. The difference between NOTIFY and BLOCK is the default
-action: on NOTIFY the dispatch proceeds in a moment unless you
-intercept; on BLOCK it pauses outright until you choose. You will
-see something like:
+**Notify and Block — both surface the same options.** The check runs
+at the moment of dispatch and gives you its reason in plain English.
+The difference between NOTIFY and BLOCK is what happens meanwhile: on
+NOTIFY the dispatch starts as the notice appears, and you stop it if
+you want another course; on BLOCK nothing starts until you choose.
+The protocol also asks the Coordinator to look at the window before
+it composes a dispatch and to come to you first when it expects a
+threshold to be crossed. That part is the Coordinator's judgment; no
+hook enforces it. You will see something like:
 
 ```
 MetaEnsemble cost gate — notify
@@ -392,7 +394,7 @@ Options:
   3. Split the Task into smaller Manifests
   4. Send the Manifest back for revision
 
-Default: proceed in a moment. Choose an option to intercept.
+Default: proceed. The dispatch has started; to change course, stop it and choose an option.
 ```
 
 The block surface is identical apart from the header and the closing

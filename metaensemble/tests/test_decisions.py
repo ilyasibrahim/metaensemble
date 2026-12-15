@@ -569,6 +569,8 @@ def test_accepting_a_flagged_deliverable_is_recorded_as_overriding_the_gate(tmp_
     [recorded] = decisions(project)
     assert recorded["run_id"] == row["run_id"] and recorded["gate"] == "quality"
     assert "correctness" in recorded["gate_reason"], "the record does not say what the gate had found"
+    assert "1 test failure(s)" in recorded["gate_reason"], \
+        f"the record names the axis and not what it found: {recorded['gate_reason']!r}"
     assert recorded["role_id"] == "backend" and recorded["note"] == "known flaky test"
     assert runs(project)[0] == row, "recording a decision must not change the Run"
 

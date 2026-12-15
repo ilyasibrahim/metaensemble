@@ -459,7 +459,7 @@ Following the SRE error-budget pattern, AWS Budgets, and Kubernetes admission co
 | State | Trigger | Behavior | Token cost of the gate |
 |---|---|---|---|
 | **Auto** | AUTO on both axes AND reversible AND not novel | Coordinator decides, dispatches, logs to Ledger. Zero narration. | ~0 (numeric hook check) |
-| **Notify** | At least one axis NOTIFY, none BLOCK | Surfaces a one-paragraph diagnosis and the same four structured options BLOCK would offer, with `default: proceed in a moment`. The dispatch proceeds unless intercepted; the structured payload is persisted to `state/notifies/<session>-<ts>.json` for Coordinator recovery. | ~40 tokens |
+| **Notify** | At least one axis NOTIFY, none BLOCK | Surfaces a one-paragraph diagnosis and the same four structured options BLOCK would offer, with `default: proceed`. The dispatch is not held: it starts as the notice is shown, and changing course means stopping it. The structured payload is persisted to `state/notifies/<session>-<ts>.json` for Coordinator recovery. | ~40 tokens |
 | **Block** | At least one axis BLOCK OR irreversible action OR novel pattern | Coordinator emits four structured options with token estimates and waits for the Principal. Default action is `paused`. Persisted to `state/blocks/<session>-<ts>.json`. | ~80 tokens |
 
 The gate is two-axis. *Axis 1 — run size* compares the dispatch's estimated tokens to the **window capacity** (a fixed reference, not a moving denominator). *Axis 2 — window headroom* compares the **remaining percentage** of capacity to two thresholds, surfacing "running out of window" as its own independent signal regardless of how big the next dispatch is.
@@ -578,7 +578,7 @@ The cost gate fires before dispatch because cost is a property of the *intended*
 
 ### The Principal's decision on a Deliverable
 
-The Principal accepts the Deliverable as it is (option 1), routes it to peer review, re-dispatches, or splits the work, and `metaensemble decide <run_id> --gate quality --option <1-4>` writes the choice to the Ledger (`decisions`, §5). Option 1 is recorded as overriding the gate, with the axes that had flagged the Deliverable. The Run row is not changed. After a foreground dispatch the surface, with the Run's id, goes to the Principal and to the Coordinator; for a Run recorded when a turn ends, the turn's summary names the Run. A Deliverable the gate did not flag asks for no decision, and none can be recorded for it. Project-level threshold relaxation lives in `<project>/.metaensemble/quality.yaml`.
+The Principal accepts the Deliverable as it is (option 1), routes it to peer review, re-dispatches, or splits the work, and `metaensemble decide <run_id> --gate quality --option <1-4>` writes the choice to the Ledger (`decisions`, §5). Option 1 is recorded as overriding the gate, with the axes that had flagged the Deliverable and what each had found. The Run row is not changed. After a foreground dispatch the surface, with the Run's id, goes to the Principal and to the Coordinator; for a Run recorded when a turn ends, the turn's summary names the Run. A Deliverable the gate did not flag asks for no decision, and none can be recorded for it. Project-level threshold relaxation lives in `<project>/.metaensemble/quality.yaml`.
 
 ---
 

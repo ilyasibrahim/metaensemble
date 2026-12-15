@@ -400,16 +400,27 @@ def record_cost_decision(
 
 
 def _flagged_axes(findings_json: str | None) -> str | None:
-    """The axes that made the quality gate flag a Deliverable, in a few words."""
+    """What made the quality gate flag a Deliverable: each flagged axis and what it found.
+
+    The first finding of an axis is given and the rest are counted, the way the
+    gate's own summary gives them. The Run keeps them all.
+    """
     try:
-        axes = (json.loads(findings_json or "{}") or {}).get("axes") or []
+        loaded = json.loads(findings_json or "{}")
     except ValueError:
         return None
-    pieces = [
-        f"{a.get('name')}: {a.get('state')}"
-        for a in axes
-        if isinstance(a, dict) and a.get("state") in DECISION_GATE_STATES
-    ]
+    axes = loaded.get("axes") if isinstance(loaded, dict) else None
+    pieces = []
+    for a in axes if isinstance(axes, list) else []:
+        if not isinstance(a, dict) or a.get("state") not in DECISION_GATE_STATES:
+            continue
+        found = a.get("findings") if isinstance(a.get("findings"), list) else []
+        found = [str(f) for f in found if str(f).strip()]
+        if found:
+            more = f" (+{len(found) - 1} more)" if len(found) > 1 else ""
+            pieces.append(f"{a.get('name')}: {found[0]}{more}")
+        else:
+            pieces.append(f"{a.get('name')}: {a.get('state')}")
     return "; ".join(pieces) or None
 
 

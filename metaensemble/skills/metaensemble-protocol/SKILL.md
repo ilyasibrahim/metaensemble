@@ -204,7 +204,7 @@ Wait for the Principal's pick. Never auto-choose.
 
 **Reactive recovery.** A blocked dispatch arrives as a native permission denial whose reason carries the full decision surface (window state, run estimate, and the four options) — surface it as written. If the denial text was lost (older runtime rendering, truncated display), read the most recent file in `<project>/.metaensemble/state/blocks/`: the JSON carries `reason`, `estimated_tokens`, `estimated_pct_of_window`, `manifest_id`, `state` (`block`), `run_id`, `options`, and `default` (`paused`). Surface the same English block. Wait for the choice, then record it: `"$HOME/.metaensemble/runtime/bin/me-run" decide <run_id> --gate cost --option <n>`. Only after option 1 is recorded, send the same dispatch again, unchanged: it proceeds once. A changed prompt, parameter or Manifest is a new dispatch and is judged afresh. Never record a choice the Principal did not make; `ledger decisions` shows them every entry.
 
-**NOTIFY surface.** When the cost gate notifies, the dispatch proceeds and the same option set lands in `state/notifies/<session>-<ts>.json` (with `default: proceed`). Surface the diagnosis and options to the Principal so an intercept is possible; otherwise the Run completes uninterrupted.
+**NOTIFY surface.** When the cost gate notifies, the dispatch starts at once and the same option set lands in `state/notifies/<session>-<ts>.json` (with `default: proceed`). You read the notice when the tool call returns, which for a foreground dispatch is after the Run. Surface the diagnosis and options to the Principal. If they choose another course, stop a Run that is still going and act on the choice.
 
 ---
 

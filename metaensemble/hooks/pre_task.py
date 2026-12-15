@@ -172,9 +172,9 @@ def _remaining_window(
 
 # The same four structured options apply on both NOTIFY and BLOCK so the
 # Principal never has to invent the right intervention under time pressure.
-# What differs between the two states is the *default* action: NOTIFY
-# proceeds in a moment unless intercepted, BLOCK pauses outright until the
-# Principal chooses.
+# What differs between the two states is what happens meanwhile: a NOTIFY
+# dispatch starts as its notice is shown, and a BLOCK dispatch does not
+# start until the Principal chooses.
 _DECISION_OPTIONS: tuple[dict, ...] = (
     {"id": 1, "label": "Approve and proceed at current tier"},
     {"id": 2, "label": "Drop the model tier and retry (haiku/sonnet)"},
@@ -229,7 +229,7 @@ def _format_decision_surface(
     default_line = (
         "Default: paused. Choose an option to proceed."
         if blocked
-        else "Default: proceed in a moment. Choose an option to intercept."
+        else "Default: proceed. The dispatch has started; to change course, stop it and choose an option."
     )
     lines = [
         header,

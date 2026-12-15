@@ -258,7 +258,7 @@ Persisted record of a cost-gate BLOCK decision. Carries `reason`, `estimated_tok
 **Shape:** JSON file at `<project>/.metaensemble/state/notifies/<session>-<ts>.json`.
 **Analog:** Same shape as the BLOCK sentinel.
 
-Persisted record of a cost-gate NOTIFY decision. Same fields as the BLOCK sentinel with `state: notify` and `default: proceed`. The dispatch proceeds while the Coordinator surfaces the options so the Principal can intercept. Introduced in v0.1.0 alongside the grammar change that put structured options on both NOTIFY and BLOCK rather than BLOCK alone.
+Persisted record of a cost-gate NOTIFY decision. Same fields as the BLOCK sentinel with `state: notify` and `default: proceed`. The dispatch starts as the notice is shown. The Coordinator surfaces the options, and changing course means stopping the Run. Introduced in v0.1.0 alongside the grammar change that put structured options on both NOTIFY and BLOCK rather than BLOCK alone.
 
 ### Deliverable check (quality gate)
 **Shape:** Evaluation of a finished Run, in `metaensemble/lib/quality_gate.py` and `metaensemble/lib/quality_runners.py`. It runs when a background agent stops, or when a foreground dispatch returns.

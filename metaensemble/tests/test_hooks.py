@@ -317,8 +317,9 @@ def test_pre_task_auto_short_prompt(state_root):
 def test_pre_task_notify_surfaces_structured_options(state_root):
     """A prompt sized between the soft and hard thresholds should NOTIFY,
     proceed (exit 0), and surface the same structured options BLOCK would,
-    so the Principal can intercept without having to invent the right
-    action under time pressure.
+    so the Principal can change course without having to invent the right
+    action under time pressure. The notice says the dispatch has started:
+    the gate does not pause a dispatch it only flags.
 
     Soft threshold is 20% of 88k capacity = ~17.6k tokens (70.4k chars
     at the 4-char-per-token estimate); hard is 40% = ~35.2k tokens.
@@ -348,7 +349,8 @@ def test_pre_task_notify_surfaces_structured_options(state_root):
     assert "Drop the model tier" in msg
     assert "Split the Task" in msg
     assert "Send the Manifest back for revision" in msg
-    assert "Default: proceed" in msg
+    assert "Default: proceed. The dispatch has started" in msg
+    assert "in a moment" not in msg, "the notice promises a pause the gate does not make"
     # NOTIFY proceeds — it must not carry a native permission decision.
     # What it does carry is the same surface for the Coordinator to read:
     # `systemMessage` is shown to the person only.
