@@ -377,8 +377,9 @@ fixtures and baseline cells are present in the run.
 
 ## Operating constraints
 
-- **Platform**: Tested on macOS Darwin 25.4 and Linux (CI matrix:
-  Python 3.10, 3.11, 3.12, 3.13). Windows is not currently exercised.
+- **Platform**: Tested on macOS 27.0 (Darwin 27.0). On Linux only the
+  test suite is run (CI matrix: Python 3.10, 3.11, 3.12, 3.13). Windows
+  is not currently exercised.
 - **Runtime**: Requires Claude Code with the PreToolUse, PostToolUse,
   SessionStart, SubagentStop and Stop hook events. Tested on Claude Code
   2.1.337 (the event order and fields were also observed on 2.1.334).
