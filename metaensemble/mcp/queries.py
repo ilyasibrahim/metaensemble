@@ -37,6 +37,8 @@ from metaensemble.lib.ledger import (
     Ledger,
     Role,
     Run,
+    ended_ts_is,
+    tokens_are,
 )
 
 
@@ -57,9 +59,8 @@ class _ReadOnlyLedger(Ledger):
     still ride the R1 named-query API while writes are refused by SQLite.
     """
 
-    def __init__(self, db_path: Path | str, jsonl_path: Path | str):
+    def __init__(self, db_path: Path | str, jsonl_path: Path | str | None = None):
         self.db_path = Path(db_path)
-        self.jsonl_path = Path(jsonl_path)
         uri = f"{self.db_path.resolve(strict=False).as_uri()}?mode=ro"
         self._conn = sqlite3.connect(uri, uri=True)
         self._conn.row_factory = sqlite3.Row
@@ -69,8 +70,8 @@ def open_readonly_ledger(state_dir: Path | None = None) -> Ledger | None:
     """Open this project's Ledger for reading only, or None when absent.
 
     Resolves the state directory the way the CLI tools do — the
-    METAENSEMBLE_STATE_DIR override, else `<cwd>/.metaensemble/state` —
-    unless an explicit directory is passed. Returns None when the Ledger DB
+    METAENSEMBLE_STATE_DIR override, else the adopted project the process
+    sits in — unless an explicit directory is passed. Returns None when the Ledger DB
     file does not exist yet, so callers degrade to an empty result on an
     uninitialized project rather than raising. The caller owns the returned
     connection and must close it.
@@ -79,7 +80,7 @@ def open_readonly_ledger(state_dir: Path | None = None) -> Ledger | None:
     db = resolved / "department.db"
     if not db.exists():
         return None
-    return _ReadOnlyLedger(db, resolved / "runs.jsonl")
+    return _ReadOnlyLedger(db)
 
 
 @contextmanager
@@ -142,6 +143,24 @@ def _run_to_dict(run: Run) -> dict:
         "brief_in_path": run.brief_in_path,
         "brief_out_path": run.brief_out_path,
         "deliverable_path": run.deliverable_path,
+        # What the agent reported, what the runtime established, and what a
+        # check verified are kept apart. All null on a Run recorded before
+        # these were stored.
+        "reported_outcome": run.reported_outcome,
+        "runtime_outcome": run.runtime_outcome,
+        "verified_state": run.verified_state,
+        "end_evidence": run.end_evidence,
+        "end_exact": None if run.end_exact is None else bool(run.end_exact),
+        # What `ended_ts` stands for: `ended_at` (the observed end), `ended_by`
+        # (the runtime showed the Run was over by then) or `closed_at` (only
+        # when the record was closed).
+        "ended_ts_is": ended_ts_is(run.end_evidence),
+        # Where the token figures came from, and so what they are:
+        # `whole_run`, `floor` (at least this much) or `estimate`.
+        "tokens_source": run.tokens_source,
+        "tokens_are": tokens_are(run.tokens_source),
+        "writer_version": run.writer_version,
+        "runtime_version": run.runtime_version,
     }
 
 
@@ -322,6 +341,8 @@ def window_burn(window_id: str | None = None) -> dict:
                     "tokens_in": 0,
                     "tokens_out": 0,
                     "run_count": 0,
+                    "floor_runs": 0,
+                    "estimated_runs": 0,
                     "scope": scope,
                 }
             summary = ledger.get_window_burn(resolved_window)
@@ -330,6 +351,10 @@ def window_burn(window_id: str | None = None) -> dict:
                 "tokens_in": summary.total_tokens_in,
                 "tokens_out": summary.total_tokens_out,
                 "run_count": summary.total_runs,
+                # Runs in the totals whose figure is not the whole Run. With
+                # any `floor_runs`, the totals are at least what was used.
+                "floor_runs": summary.floor_runs,
+                "estimated_runs": summary.estimated_runs,
                 "scope": scope,
             }
     except Exception:
@@ -338,6 +363,8 @@ def window_burn(window_id: str | None = None) -> dict:
             "tokens_in": 0,
             "tokens_out": 0,
             "run_count": 0,
+            "floor_runs": 0,
+            "estimated_runs": 0,
             "scope": scope,
             "error": "ledger read failed",
         }
@@ -353,9 +380,28 @@ def ledger_stats() -> dict:
     carries the telemetry-scope note from `window_burn`.
     """
     outcomes = outcome_counts()
-    return {
+    stats = {
         "total_runs": sum(outcomes.values()),
         "outcome_counts": outcomes,
         "top_executors": top_executors(limit=5),
         "window": window_burn(),
     }
+    note = no_project_note()
+    if note:
+        stats["note"] = note
+    return stats
+
+
+def no_project_note() -> str | None:
+    """Why there is no Ledger to read here, or None when there is a project.
+
+    Outside an adopted project every query answers with an empty result. This
+    says why, so an empty answer is not read as "no Runs".
+    """
+    try:
+        hooks_common.state_dir()
+    except hooks_common.NoProject as exc:
+        return f"No Ledger is being read: {exc}."
+    except Exception:  # nosec B110 - a note that cannot be worked out is simply absent
+        return None
+    return None

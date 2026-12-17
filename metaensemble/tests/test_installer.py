@@ -2108,6 +2108,42 @@ def test_discover_projects_finds_installed_and_not_installed(tmp_path):
     assert str(proj_b) in by_path
     assert not by_path[str(proj_b)].has_ledger_db
     assert by_path[str(proj_b)].run_count == 0
+    # A Ledger alone does not make a folder a project.
+    assert by_path[str(proj_a)].status == "stray state"
+    assert by_path[str(proj_b)].status == "not adopted"
+    assert not list((proj_a / ".metaensemble" / "state").glob("department.db-*")), \
+        "listing a folder left SQLite side files in it"
+
+
+def test_projects_listing_says_how_each_folder_stands(tmp_path):
+    from metaensemble.lib.installer import discover_projects, render_projects
+    from metaensemble.lib.project import write_adoption
+    from metaensemble.tests.test_migration import _legacy_ledger, _legacy_project
+
+    fake_home = tmp_path / "home"
+    registry = fake_home / ".claude" / "projects"
+    adopted = tmp_path / "adopted"
+    (adopted / ".metaensemble" / "state").mkdir(parents=True)
+    write_adoption(adopted)
+    earlier = _legacy_project(tmp_path, name="earlier")
+    stray = tmp_path / "stray"
+    _legacy_ledger(stray / ".metaensemble" / "state" / "department.db")
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    for folder in (adopted, earlier, stray, plain):
+        entry = registry / f"x-{folder.name}"
+        entry.mkdir(parents=True)
+        (entry / "session.jsonl").write_text(
+            f'{{"timestamp":"2026-12-01T10:00:00Z","cwd":"{folder}","message":{{}}}}\n'
+        )
+
+    found = {p.path.name: p.status for p in discover_projects(home=fake_home)}
+    assert found == {"adopted": "adopted", "earlier": "needs migrate", "stray": "stray state",
+                     "plain": "not adopted"}
+
+    text = render_projects(discover_projects(home=fake_home))
+    assert "| needs migrate | 6 |" in text and "| stray state | 6 |" in text
+    assert "run `metaensemble migrate` in it" in text and "never adopted the framework" in text
 
 
 def test_discover_projects_skips_user_home(tmp_path):
@@ -2891,7 +2927,11 @@ def test_runner_uses_quoted_absolute_path(tmp_path):
     body = _runner_text("/usr/local/anaconda3/bin/python")
     assert body.startswith("#!/bin/sh\n")
     # Absolute path appears literally (no quoting needed for safe chars).
-    assert "exec /usr/local/anaconda3/bin/python -m metaensemble.cli" in body
+    assert "exec /usr/local/anaconda3/bin/python -c " in body
+    # The session's folder is kept off the import path: `python -m` would
+    # import a `metaensemble/` package found in the current directory.
+    assert " -m metaensemble" not in body
+    assert "from metaensemble.cli import main" in body
     # Tail forwards positional args.
     assert body.rstrip().endswith('"$@"')
 

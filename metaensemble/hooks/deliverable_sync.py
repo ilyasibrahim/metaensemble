@@ -23,10 +23,11 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent))
 
 from metaensemble.hooks._common import (  # noqa: E402
+    activate,
+    deactivate,
     emit,
     log_error,
     read_input,
-    state_dir,
 )
 
 
@@ -53,8 +54,15 @@ def run() -> int:
         emit({"continue": True})
         return 0
 
+    # The index belongs to an adopted project. Outside one, a Markdown file
+    # under some `reports/` folder is none of the framework's business.
+    ctx = activate(payload)
+    if ctx is None:
+        emit({"continue": True})
+        return 0
+
     try:
-        index_path = state_dir() / DELIVERABLE_INDEX_PATH
+        index_path = ctx.state_dir / DELIVERABLE_INDEX_PATH
         index_path.parent.mkdir(parents=True, exist_ok=True)
         # Append the path; the Registry view de-duplicates on read.
         import json
@@ -65,6 +73,7 @@ def run() -> int:
     except Exception as exc:
         log_error("deliverable-sync-failed", str(exc), {"file_path": file_path})
 
+    deactivate()
     emit({"continue": True})
     return 0
 

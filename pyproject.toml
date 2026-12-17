@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "metaensemble"
-version = "0.3.0"
+version = "0.4.0"
 description = "A typed runtime for ensembles of cognitive agents"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -30,7 +30,7 @@ test = [
   "coverage>=7.0",    # coverage delta — line-coverage report (local)
   "build>=1.0",       # wheel build — used by test_wheel_smoke
   "tomli>=2.0; python_version < '3.11'",  # tomllib backport — used by test_cli
-  "mcp>=1.2",         # MCP SDK — exercises test_mcp_server (server wiring) in CI
+  "mcp>=1.2,<2",      # MCP SDK — exercises test_mcp_server (server wiring) in CI
 ]
 
 # `[mcp]` adds the Model Context Protocol Python SDK, required only by the
@@ -38,9 +38,10 @@ test = [
 # `metaensemble-mcp` console script). The default install stays
 # jsonschema + pyyaml; MCP is opt-in, so non-MCP users carry no extra
 # dependency. Floor pinned to the release line that ships the high-level
-# FastMCP API (`mcp.server.fastmcp`); validated against 1.28.1.
+# FastMCP API (`mcp.server.fastmcp`); validated against 1.28.1. Capped below
+# 2: the 2.x line moved that API, and the server is written against 1.x.
 mcp = [
-  "mcp>=1.2",         # Model Context Protocol Python SDK (FastMCP high-level API)
+  "mcp>=1.2,<2",      # Model Context Protocol Python SDK (FastMCP high-level API)
 ]
 
 # `[quality]` is the production runtime profile for the quality gate.
@@ -90,6 +91,12 @@ evals = [
   "cassettes/**/*.json",
   "cassettes/**/*.jsonl",
 ]
+
+[tool.ruff.lint]
+# The rule set this codebase is written against: the rules ruff applied by
+# default up to 0.14. Named explicitly so that `ruff check` gives the same
+# answer on every ruff release; newer releases widen the defaults.
+select = ["E4", "E7", "E9", "F"]
 
 [tool.pytest.ini_options]
 testpaths = ["metaensemble/tests"]

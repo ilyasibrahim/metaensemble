@@ -66,7 +66,7 @@ If you installed from a clone with `pip install -e .`, `user-setup` prints a not
 metaensemble doctor
 ```
 
-The doctor prints a Markdown digest of the install's health. With Steps 1 and 2 done, `C9 Runtime vendored` and `C12 Install topology` should both report `OK`. `C1` and `C6` are legacy and will show as `SKIP`. `C4 Project state directory initialized` will WARN until you complete Step 4 below from your project's root.
+The doctor prints a Markdown digest of the install's health. With Steps 1 and 2 done, `C9 Runtime vendored`, `C12 Install topology` and `C15 Launcher` should report `OK`. `C1` and `C6` are legacy and will show as `SKIP`. `C4 Project state directory initialized` will WARN until you complete Step 4 below from your project's root.
 
 ### Step 4 — Bootstrap your project
 
@@ -76,7 +76,11 @@ From inside the project you want to use MetaEnsemble in:
 metaensemble init
 ```
 
-This creates `.metaensemble/` with the Ledger database, the manifests directory, and a copy of the budget configuration template. Nothing about your project is touched outside that directory. **`metaensemble adopt` auto-runs `init` internally**, so running this step manually is optional — it exists so you can initialize project state without committing to an install yet, and so the doctor's `C4` check reports OK before you inspect.
+This creates `.metaensemble/` with the Ledger database, the manifests directory, a copy of the budget configuration template, and the adoption record (`adoption.json`) that makes this folder a project. Nothing about your project is touched outside that directory. **`metaensemble adopt` auto-runs `init` internally**, so running this step manually is optional — it exists so you can initialize project state without committing to an install yet, and so the doctor's `C4` check reports OK before you inspect.
+
+The adoption record is the boundary. The hooks are registered once for the whole machine, and they act only where a record says so: in this folder and its subfolders. A session opened anywhere else is left alone, and nothing is written there.
+
+Adoption is yours to give. The record only counts if it was made on this machine, for this folder. So a repository you clone that already contains one stays inert until you run `metaensemble adopt` in it yourself. The same goes for a copy of a project you adopted, and for a project you moved or renamed: run `adopt` there once. A moved project keeps its Ledger and its record, and a copy gets a record of its own while the original stays adopted. Do that only for a folder you trust: adopting means its `.metaensemble/` is trusted, including any check commands in its `quality.yaml`.
 
 ### Step 5 — Survey, edit decisions, then install
 
@@ -138,7 +142,7 @@ metaensemble adopt --dry-run                  # preview the per-project actions 
 
 The two user-setup layouts differ in whether MetaEnsemble's own pieces (slash commands, output styles) install in namespaced subdirectories or at the top level. The per-agent and per-Role behaviour is driven by your `install-decisions.yaml`, not by the layout flag — your agents will be handled the way you said, regardless of which layout you pick.
 
-Two output styles ship with the runtime. `wire` is terse JSON for Briefs passed between Executors; `deliverable` is Markdown for the final Principal-facing answer. In `namespaced` layout they install as `metaensemble-wire.md` and `metaensemble-deliverable.md`; in `top-level` layout they install as `wire.md` and `deliverable.md`.
+Two output styles ship with the runtime. `deliverable`, the default, is Markdown for anything a person will read. `wire` is terse JSON for an answer that another Executor will consume, when the Coordinator asks for it. In `namespaced` layout they install as `metaensemble-wire.md` and `metaensemble-deliverable.md`; in `top-level` layout they install as `wire.md` and `deliverable.md`.
 
 Everything `adopt` does is backed up to `<project>/.metaensemble/backups/<timestamp>/` and reversible via `metaensemble unadopt`. The unadopt walks the full chain of installs in the project, restores converted agents from backup, strips the managed `.gitignore` block, and prints a residue report naming everything that survived. Pass `--purge-state` to also delete `<project>/.metaensemble/` entirely. To remove the user-level integration too, run `metaensemble user-teardown` (pass `--purge-state` to also delete `~/.metaensemble/`).
 
@@ -162,7 +166,11 @@ Open your agent runtime in your project directory. Before you type anything, you
 - Active Executors (last 7 days): 0
 ```
 
-If the previous session was interrupted (`kill -9`, budget exhaustion, or a runtime crash that skipped the Stop hook), you may also see a line like `- Reconciled 1 stale pending Run(s) from prior sessions`. That is `session_start.py` running the on-demand reconciler over sidecars older than one hour; the housekeeping is automatic. See [`/dispatch` recovery](#when-something-feels-off) for the on-demand `metaensemble reconcile` command if you ever need to force the sweep yourself.
+If an earlier session left dispatches behind, you may also see `- Unresolved Runs from earlier sessions: 1, oldest 3h`. It means a dispatch has not been confirmed to have ended: it may still be running in another window, or its session may have died (`kill -9`, a crash). Opening a new session tells MetaEnsemble nothing about that, so it does not guess. It leaves the Run pending. The same line appears after `/clear` while a background agent is still working: the conversation goes on under a new session, and the new session cannot confirm what the old one dispatched.
+
+If you know the Run is over, `metaensemble reconcile` closes its record now; see [recovery](#when-something-feels-off). The record says `unknown`, and keeps the agent's last report when it gave one (shown as `unknown (reported ok)`). Your word that a Run is over does not show how it ended, so MetaEnsemble does not record it as completed. Without the command, the same happens at the first session you start in the project once the record is seven days old, and the digest then says `- Closed 1 Run record(s) left by earlier sessions as unknown: nothing showed how they ended within the retention horizon`. Seven days is a retention setting (`lifecycle.unresolved_horizon_days` in `budgets.yaml`), not a sign that the Run ended, and nothing happens on a timer: the record stays open until a session starts.
+
+If you open a session in a project that was adopted with a version before 0.4.0, the digest says so and names the command to run: `metaensemble migrate`. Until then nothing is recorded there.
 
 You are oriented. You are ready to work.
 
@@ -182,12 +190,14 @@ the way you would brief a chief of staff.
 
 The Coordinator will respond in English with a plan: which Executors will run, which Manifest they will work from, what the budget is. Read three or four sentences and either approve or redirect.
 
-If the proposed work is small and the 5-hour window has headroom, the Coordinator dispatches without asking. If either the run is large or the window is running low, the Coordinator pauses before dispatching and brings you in:
+Small, familiar work that can be undone is dispatched without asking while the 5-hour window has headroom. Work that is large, that cannot be undone, or that is new to the project is held at the gate and brought to you, and so is any dispatch once the window runs low. This request is the first of its kind in the project and its Manifest declares it irreversible, so you would see:
 
 ```
-MetaEnsemble cost gate — block
-  Reason: action is irreversible; mandatory peer review and Principal approval
-  Estimated tokens: 8000 (9.1% of window capacity)
+## MetaEnsemble cost gate — block
+Reason: action is irreversible (its Manifest declares the work irreversible); mandatory peer review and Principal approval; also novel Manifest pattern; first occurrence blocks for Principal review
+Estimated tokens: 8000 (9.1% of window capacity)
+
+Hint: this Role has not yet finished this Manifest task successfully 2 time(s). Option 1 lets it run. From 2 successful Run(s) the gate only flags the pattern, and from 3 it proceeds quietly.
 
 Options:
   1. Approve and proceed at current tier
@@ -196,9 +206,11 @@ Options:
   4. Send the Manifest back for revision
 
 Default: paused. Choose an option to proceed.
+The Principal's choice is recorded with: "$HOME/.metaensemble/runtime/bin/me-run" decide 01a2794b-c6f1-7ec2-bc36-bf479d5806a2 --gate cost --option <1-4>
+Once option 1 is recorded, this same dispatch, sent again unchanged, proceeds once.
 ```
 
-You pick a number. The Coordinator proceeds with your choice; it never auto-overrides. On NOTIFY the same options appear with `Default: proceed in a moment. Choose an option to intercept.` so the dispatch goes through unless you stop it.
+You pick a number. The Coordinator records your choice in the Ledger and acts on it; it never chooses for you. Option 1 lets this same dispatch through, once: the Coordinator sends it again unchanged, and it starts. On NOTIFY the same options appear with `Default: proceed. The dispatch has started; to change course, stop it and choose an option.` A flagged dispatch is not held: it starts as the notice appears.
 
 When the Executors are done, the Coordinator returns a Deliverable: a Markdown report in plain English describing what was done, what was decided, and what was discovered. You read it, decide whether to ship, and move on.
 
@@ -209,7 +221,7 @@ When you close the session, the Coordinator emits a summary:
 - Window `2026-05-13T05`: 15.4% of capacity consumed (13,547 tokens, source: runtime rate_limits feed, 2h13m left in window)
 - 7-day window: 9.1% used (5d20h left)
 - This session: 6,210 tokens (main agent: 4,180, MetaEnsemble: 2,030)
-- Runs completed this session: 4
+- Runs recorded this session: 4
 - Executors active this session: 3
 - Outputs recorded (4):
   - .metaensemble/reports/implementation/auth-reset-20260513.md
@@ -218,32 +230,27 @@ When you close the session, the Coordinator emits a summary:
   - .metaensemble/reports/implementation/auth-synthesis-20260513.md
 ```
 
+The lines that say "this session" count the Runs this session dispatched, and the MetaEnsemble figure is their tokens in the current window. Another session working in the same project has a summary of its own. The summary finds your Runs among the newest 500 in the project, and says "at least" when the project holds more than that.
+
+If a token figure for one of this window's dispatched Runs is a floor or an estimate, the summary says so on a line of its own, for example `- Tokens of dispatched Runs, this window: at least: 1 Run(s) counted at a floor`. The session-start block carries the same line when the figure it reports is the Ledger's.
+
 That is the full loop. State intent, approve when asked, read Deliverables, close.
 
 ---
 
 ## How MetaEnsemble engages
 
-MetaEnsemble is opt-in by design. The Coordinator's protocol engages when you invoke `/dispatch` (or any other MetaEnsemble slash command). Plain Claude Code work — asking the main agent to help with something in English, without naming MetaEnsemble vocabulary and without a slash command — passes through the hooks invisibly. The hooks fire on every lifecycle event because they are wired in your settings, but they only record a Run when a Task invocation comes through the Coordinator protocol with the appropriate metadata.
+MetaEnsemble acts in one place: a project that has adopted it. Inside one, there are two levels of engagement.
 
-The practical consequence is the one you might already have noticed: if you have just installed MetaEnsemble, opened a session, asked the main agent for help with something, and then run `/standup`, you should expect to see zero Runs. That is not a bug; the system is honestly telling you that no MetaEnsemble Run has been created yet because no engagement command has been used. The remedy is to use `/dispatch` for the next piece of work and watch the numbers move.
+**Recording is automatic.** Every subagent dispatch in an adopted project passes the cost gate and is recorded as a Run, whether you typed `/dispatch` or the main agent decided on its own to delegate. Work the main agent does itself, without dispatching, creates no Run. So if you have just installed MetaEnsemble, opened a session, asked the main agent for help, and then run `/standup`, zero Runs is the honest answer when nothing was dispatched.
 
-The design respects your existing workflow. You did not lose Claude Code by installing MetaEnsemble; you gained an opt-in layer on top of it. When you want the layer engaged, you invoke it.
+**The protocol is opt-in.** `/dispatch` (or any other MetaEnsemble slash command) engages the Coordinator's protocol: it plans the Task, writes a Manifest, picks Roles, and synthesizes a Deliverable. Without it you get the runtime's ordinary subagents, still recorded, without the contract around them.
 
-For dispatched work, MetaEnsemble treats the directory where you ran
-`metaensemble adopt` as the project boundary. File edits made by an
-Executor are allowed inside that root and recorded on the Run; an edit
-that resolves outside the root is blocked with a recovery message. If
-your real project root is one directory higher, install and dispatch
-from that higher directory rather than from a generated subfolder.
-During a raw or expanded `/dispatch` command, direct file edits by the
-Coordinator are also blocked unless an Executor Run is active. That
-keeps `/dispatch` accountable: file-changing work must go through
-Task/Agent so the Ledger can record what happened.
-For file-changing tasks, be explicit when needed: "use a frontend
-Executor via Task/Agent; the parent Coordinator must not call Edit or
-Write directly." If the Coordinator deviates, the guard blocks the edit
-and the Run remains auditable instead of silently mutating the project.
+The design respects your existing workflow. You did not lose Claude Code by installing MetaEnsemble; you gained a layer on top of it. Outside an adopted project the hooks do nothing at all.
+
+The project boundary is the folder that holds the adoption record, the one where you ran `metaensemble adopt`. A session opened in a subfolder still belongs to the project and records into it; nothing is created in the subfolder. File edits made by an Executor are allowed inside the project root and recorded on the Run; an edit that resolves outside the root is refused with a recovery message. Scratch files under the system's temporary folder are the exception, since a file there changes no project. Your own edits, and the Coordinator's, are not restricted by that guard.
+
+One more guard keeps `/dispatch` accountable. While a typed `/dispatch` command is being handled and no Executor Run is in flight, direct file edits by the Coordinator are refused, so that file-changing work goes through an Executor and the Ledger records what happened. Writing the Manifest is allowed. For file-changing tasks, be explicit when needed: "use a frontend Executor via Task/Agent; the parent Coordinator must not call Edit or Write directly."
 
 ---
 
@@ -255,12 +262,12 @@ Seven commands ship with MetaEnsemble. Below they are organized by how often you
 
 #### `/dispatch <task description> [flags]`
 
-The most important command, and the engagement trigger for everything else. `/dispatch` hands a piece of work to the Coordinator, which plans the Task, composes the Manifest, spawns one or more Executors, and synthesizes a Deliverable for you. Without `/dispatch` (or another MetaEnsemble slash command) the Coordinator's protocol does not engage and your work goes through the agent runtime's normal subagent machinery without producing any Run entries.
+The most important command, and the engagement trigger for everything else. `/dispatch` hands a piece of work to the Coordinator, which plans the Task, composes the Manifest, spawns one or more Executors, and synthesizes a Deliverable for you. Without `/dispatch` (or another MetaEnsemble slash command) the Coordinator's protocol does not engage: a subagent the main agent launches on its own is still gated and recorded, but no Manifest is written for it and no synthesis follows.
 
 The description after `/dispatch` is plain English; the Coordinator reads it as your intent. Flags trigger the multi-instance patterns from [`ARCHITECTURE.md`](./ARCHITECTURE.md) §12:
 
-- `--fanout N` — spawn N Executors of one Role with divergent Briefs; explore alternative approaches in parallel.
-- `--consensus N` — spawn N Executors of one Role with the same Brief; surface majority and dissent rather than averaging.
+- `--fanout N` — spawn N Executors of one Role with divergent prompts; explore alternative approaches in parallel.
+- `--consensus N` — spawn N Executors of one Role with the same prompt; surface majority and dissent rather than averaging. The majority is the position most reviewers hold, and a tie is reported as a split.
 - `--shadow tier1,tier2` — run two Executors of the same Role at different model tiers; validate downward tiering before committing to a model change.
 - `--peer-review role1,role2` — cross-Role validation; mandatory for irreversible Tasks per ARCHITECTURE §12.
 
@@ -277,7 +284,7 @@ After you send the command, the Coordinator responds in English with a plan: whi
 
 #### `/standup`
 
-Daily orientation. Surfaces the current window status, Runs completed in the last twenty-four hours, top token consumers, and Executors active in the last week. Run it first thing when you open a session you did not just create — five-second read that tells you where you left off and where the budget stands. The session-start digest already shows a shorter version of this when a fresh session opens; `/standup` is the on-demand fuller view.
+Daily orientation. Surfaces the current window status, the Runs recorded in the last twenty-four hours (by outcome, with reported and verified successes told apart), any dispatches still pending, top token consumers, and Executors active in the last week. Run it first thing when you open a session you did not just create — five-second read that tells you where you left off and where the budget stands. The session-start digest already shows a shorter version of this when a fresh session opens; `/standup` is the on-demand fuller view.
 
 #### `/limits`
 
@@ -289,7 +296,9 @@ Telemetry labels are deliberately literal. `of plan used` appears only when the 
 
 #### `/relaunch <alias> [--full]`
 
-Resume a prior Executor's thread across sessions. Aliases are short and Role-prefixed (`arch-7b3`, `be-9c1`); you learn them from `/standup`, `/executors`, or from a Deliverable's byline. The cheap default loads the Executor's last Brief and the summary of its last Deliverable, which is usually enough for most resumptions. `--full` reads the entire prior Deliverable and every prior Brief in the Executor's Run history; the cost grows with history length, so use sparingly. Use `/relaunch` when you want continuity by Executor — picking up the same colleague's thread — rather than spinning up a fresh Executor of the same Role.
+Resume a prior Executor's thread across sessions. Aliases are short and Role-prefixed (`arch-7b3`, `be-9c1`); you learn them from `/standup`, `/executors`, or from a Deliverable's byline. The cheap default loads the Executor's recent Run history (how each Run ended, how far it was verified, where its report is) and the summary of its last report, which is usually enough for most resumptions. `--full` adds a longer history and the text of the most recent reports; the cost grows with history length, so use sparingly. Use `/relaunch` when you want continuity by Executor — picking up the same colleague's thread — rather than spinning up a fresh Executor of the same Role.
+
+Continuity does not depend on `/relaunch` alone. Every Run's report is saved in the project, and whenever a standing Executor is dispatched again it is handed a short history of its own Runs as it starts, with pointers to those reports.
 
 One accounting nuance worth knowing: a Run row is stamped by the dispatch hooks, so only dispatched work lands in the Ledger. Continuing inside a resumed session (the runtime's own resume, as opposed to `/relaunch`, which dispatches a fresh Run) creates no new rows, and an Executor's Ledger trail can therefore understate a day spent in warm follow-up rounds. The durable record of that work lives in the artifacts it produced — commits, Manifests, Deliverables — rather than in additional Run rows.
 
@@ -305,8 +314,11 @@ Ad-hoc queries against the Run log. Subcommands:
 - `by-executor <alias-or-id> [--limit N]` — Runs for one Executor.
 - `by-task <task-id> [--limit N]` — Runs for one Task.
 - `window <window-id>` — aggregate burn for one 5-hour window bucket.
+- `export [-o FILE]` — every Run as JSON lines, for reading somewhere else. It is not a backup; `metaensemble backup` is.
 
-The other commands cover the common questions; `/ledger` is for when you have something specific in mind. A common reason to use it after install: `/ledger recent --limit 10` as a quick sanity check that MetaEnsemble has actually been logging Runs — if the list is empty, you have not used `/dispatch` yet and the engagement-model section above explains why.
+The other commands cover the common questions; `/ledger` is for when you have something specific in mind. A common reason to use it after install: `/ledger recent --limit 10` as a quick sanity check that MetaEnsemble has actually been logging Runs — if the list is empty, nothing has been dispatched in this project yet and the engagement section above explains why.
+
+Read the Outcome column literally. `ok (verified)` means every enabled check ran and passed. `ok (reported)` means the Executor said it succeeded and no check backed that. `unknown` means nothing showed how the Run ended. `unknown (reported ok)` means the agent said it had finished and nothing confirmed that: read the report before relying on it. Token figures are read from the subagent's own transcript. A plain figure is the whole Run. A figure marked `≥` is a floor: the Run used at least that much. Its transcript did not show the agent's last message, or the dispatch result reported other figures than that message, or the Run's end was never seen, or only its final request was reported. A figure marked `~` is an estimate. A note under the table explains each mark that appears, and a total that includes a floor says so. Below the table, a line says how many dispatches are still pending and so not in the Ledger yet.
 
 ### Tier 3 — commands for diagnosis
 
@@ -325,17 +337,21 @@ The seven slash commands above are what the Coordinator surfaces inside a Claude
 | Install lifecycle | `metaensemble setup [--layout=...]` | **Interactive wizard.** Lists projects, prompts you to pick one, asks for layout (only if user-setup hasn't run), then runs user-setup and adopt. The recommended entry point. |
 | | `metaensemble user-setup --layout={namespaced\|top-level} [--dry-run]` | User-level integration: vendors the runtime atomically into `~/.metaensemble/runtime/`, generates the runner at `runtime/bin/me-run`, and writes slash commands, hooks, statusline, output styles, and the skill into `~/.claude/`. Run once per machine; re-run after a `pip install --upgrade` to vendor the new assets (always re-vendors, so upgrades cannot ship stale state). Re-run with a different layout to switch. |
 | | `metaensemble adopt [<path>] [--dry-run]` | Per-project: inspection + `<project>/.metaensemble/` + agent conversions per `install-decisions.yaml`. Defaults to cwd; pass a path to adopt elsewhere. Requires user-setup to have run first. |
-| | `metaensemble doctor [--fix]` | Run the nine-check health audit (C1 and C6 marked `SKIP` as legacy; C9 actively verifies the vendored runtime). Always your first stop when something feels off. |
-| | `metaensemble init [--force]` | Create `<project>/.metaensemble/` from scratch. `adopt` auto-calls this; the standalone form exists for the user who wants project state before committing to an install. |
+| | `metaensemble doctor [--fix]` | Run the seventeen-check health audit (C1 and C6 marked `SKIP` as legacy). It answers for the project the current folder belongs to, and also lists state folders in places that never adopted the framework and projects waiting to be migrated. Always your first stop when something feels off. |
+| | `metaensemble init [--force]` | Create `<project>/.metaensemble/` from scratch and write the adoption record. `adopt` auto-calls this; the standalone form exists for the user who wants project state before committing to an install. |
+| | `metaensemble migrate [<path>] [--dry-run \| --rollback]` | Move a project adopted with a version before 0.4.0 to this one. Reports first, snapshots the Ledger, brings it up to date, writes the adoption record. Safe to run twice; picks up after an interruption; `--rollback` undoes it. |
 | | `metaensemble inspect` | Read-only inventory of the user's and project's existing setup. Writes `install-decisions.yaml` for you to edit. |
 | | `metaensemble manifest validate <path>` | Load and schema-validate a Manifest YAML file. Surfaces YAML errors with line:column and schema errors with the failing field path. |
 | | `metaensemble manifest new-id` | Print a fresh `hm-<UUIDv7>` Manifest id to stdout. |
 | | `metaensemble manifest scaffold <task> [-o <path>]` | Write a starter Manifest YAML (with TODO markers in every author-supplied field) to stdout, or to `-o <path>` (parent directories are created). The scaffold deliberately fails validation until the TODOs are replaced. |
-| | `metaensemble projects [--prune]` | List every Claude Code project on this machine with MetaEnsemble install status, run count, and last-run timestamp. `--prune` removes stale Claude Code project registrations whose cwd no longer exists before printing the table. |
+| | `metaensemble projects [--prune]` | List every folder Claude Code has run a session in, with its status (adopted, needs adopt, needs migrate, stray state, not adopted), run count, and last-run timestamp. `--prune` removes stale Claude Code project registrations whose cwd no longer exists before printing the table. |
 | Day-2 ops (read-only) | `metaensemble limits` / `standup` / `executors` / `perf` | Same as the slash commands above, callable from outside the session. |
-| | `metaensemble ledger {recent\|by-executor\|by-task\|window}` | Ledger queries. |
+| | `metaensemble ledger {recent\|by-executor\|by-task\|window\|decisions\|export}` | Ledger queries. `decisions` lists what was chosen at the gates. `export` writes every Run as JSON lines. |
+| | `metaensemble decide <id> --gate {cost\|quality} --option {1..4} [--note TEXT]` | Record what you chose at a gate, under the id the gate showed. The Coordinator runs it when you pick an option. Option 1 at the cost gate lets a held dispatch proceed once. |
 | | `metaensemble relaunch <alias> [--full]` | Print the relaunch context for an Executor without dispatching. |
-| Recovery and continuity | `metaensemble reconcile [--older-than-minutes N] [--dry-run]` | Write every stranded pending sidecar to the Ledger as an `interrupted` (or `budget_exceeded`) Run. Run this if a dispatch was `kill -9`'d, budget-killed, or otherwise skipped its PostToolUse hook — and always before a destructive teardown, so the Ledger captures every Run before state is removed. The session-start hook also runs the sweep with a one-hour threshold on every fresh session, so manual invocation is rarely needed. |
+| Recovery and continuity | `metaensemble reconcile [--older-than-minutes N] [--dry-run]` | Close the records of the dispatches still pending. Each is recorded as `unknown`, with the report of its last stop when it had one: your word that it is over does not show how it ended. Use it after a `kill -9` or a crash, and before a destructive teardown. Without it, the same happens at the first session you start in the project once a record is seven days old. |
+| | `metaensemble backup [<path>] [-o <dir>] [--list]` | Take a snapshot of the project's Ledger through SQLite's own backup interface, compare it with the Ledger, and prove it restores. `--list` shows the snapshots you have. |
+| | `metaensemble restore <snapshot> [<path>] [--dry-run]` | Put a snapshot back as the project's Ledger. What is there now is snapshotted first, so a restore can be undone and no Run is lost. |
 | | `metaensemble unadopt [<path>] [--purge-state]` | Reverse a project's adoption: walk its `.metaensemble/backups/` in reverse, restore converted agents, strip the managed `.gitignore` block. `--purge-state` also deletes `<project>/.metaensemble/`. User-level integration stays intact. |
 | | `metaensemble user-teardown [--purge-state]` | Reverse user-setup: remove the managed `~/.claude/` symlinks and hook entries. The vendored runtime at `~/.metaensemble/runtime/` survives so it stays usable as a recovery anchor; `--purge-state` deletes `~/.metaensemble/` entirely (runtime, runtime-versions, roles, state). Other projects' `.metaensemble/` stays intact. |
 | | `metaensemble export-agents [--target-dir] [--overwrite] [--user-only\|--project-only]` | Reverse-convert MetaEnsemble Roles back to Claude Code agent files. The documented escape hatch for the case where `unadopt` cannot replay conversions (e.g. backups directory deleted). |
@@ -361,18 +377,20 @@ Coordinator dispatches without asking. You see no prompt; the
 Deliverable arrives when the work is done. This is the default for
 small reversible work, and it should be most of your sessions.
 
-**Notify and Block — both surface the same options.** When the
-Coordinator can see a threshold is about to be crossed, it pauses
-*before* invoking the dispatch and brings the situation to you in
-plain English. The difference between NOTIFY and BLOCK is the default
-action: on NOTIFY the dispatch proceeds in a moment unless you
-intercept; on BLOCK it pauses outright until you choose. You will
-see something like:
+**Notify and Block — both surface the same options.** The check runs
+at the moment of dispatch and gives you its reason in plain English.
+The difference between NOTIFY and BLOCK is what happens meanwhile: on
+NOTIFY the dispatch starts as the notice appears, and you stop it if
+you want another course; on BLOCK nothing starts until you choose.
+The protocol also asks the Coordinator to look at the window before
+it composes a dispatch and to come to you first when it expects a
+threshold to be crossed. That part is the Coordinator's judgment; no
+hook enforces it. You will see something like:
 
 ```
-MetaEnsemble cost gate — notify
-  Reason: this dispatch is 27.4% of window capacity (soft limit 20%)
-  Estimated tokens: 24100 (27.4% of window capacity)
+## MetaEnsemble cost gate — notify
+Reason: this dispatch is 27.4% of window capacity (soft limit 20%)
+Estimated tokens: 24100 (27.4% of window capacity)
 
 Options:
   1. Approve and proceed at current tier
@@ -380,15 +398,49 @@ Options:
   3. Split the Task into smaller Manifests
   4. Send the Manifest back for revision
 
-Default: proceed in a moment. Choose an option to intercept.
+Default: proceed. The dispatch has started; to change course, stop it and choose an option.
+A choice the Principal makes is recorded with: "$HOME/.metaensemble/runtime/bin/me-run" decide 01a2794b-c47c-71ea-ad58-ce1c8681e9b1 --gate cost --option <1-4>
 ```
 
-The block surface is identical apart from the header and the closing
-line, which reads `Default: paused. Choose an option to proceed.`
-You pick a number. *Window-pressure* escalations are especially
+The block surface differs in its header and its closing lines, which
+read `Default: paused. Choose an option to proceed.` and say that the
+same dispatch, sent again unchanged, proceeds once after option 1 is
+recorded. You pick a number. *Window-pressure* escalations are especially
 important because they affect what your remaining session budget
 pays for — spending the last 20% of the window on a single dispatch
 trades away several smaller ones later in the same window.
+
+**Three things are held whatever they cost.** A dispatch over the
+run-size hard limit. Work that cannot be undone: a Manifest says so
+with `constraints.irreversible: true`, and a dispatch whose
+instructions mention a phrase on your `irreversible_actions` list
+(`git push`, `rm -rf`, `drop table` and a few more by default) is
+held too. And a Manifest pattern that is still new: the same Role on
+the same Manifest `task` name is held until it has finished
+successfully twice, only flagged the third time, and proceeds quietly
+after that. The gate judges the dispatch. It does not see the
+commands an Executor goes on to run; Claude Code's own permission
+settings govern those.
+
+**Your choice is recorded, and option 1 takes effect.** Each surface
+ends with the command that records the choice, carrying the id of
+that dispatch. The Coordinator runs it for you:
+
+```
+metaensemble decide 0198c5e2-7f3a-7b1e-9d44-2a6f0c1e5b7a --gate cost --option 1 --note "needed today"
+```
+
+After option 1 the same dispatch, sent again unchanged in the same
+session, starts, and you are told which decision let it through. One
+choice lets one dispatch through. A changed prompt, model or Manifest
+is a different dispatch and is judged afresh. The reason of a held
+dispatch names every ground that holds it, and your approval covers
+those: if the gate has a further ground when the dispatch comes back,
+it asks again, and tells you which approval is on record and why it
+does not apply. `metaensemble ledger decisions` lists every choice: what the gate said, what was chosen,
+and whether it let through something the gate had held. The record
+shows that a choice was entered, not who entered it, so that list is
+where you check what was approved in your name.
 
 **Capacity is auto-calibrated from the runtime.** The percentages you
 see come from Claude Code's own `rate_limits` feed (5-hour and 7-day
@@ -409,26 +461,32 @@ substantive work flowing without prompting on every Run.
 
 ## Deliverable check — what the Coordinator checks after a Run
 
-Every successful Run whose Manifest declares deliverables can pass
-through a five-axis deliverable check before the Deliverable is treated
-as final. Python deliverables run the built-in tool runners below;
-non-Python deliverables run the same five axes through the commands you
-configure under `axis_commands` in `.metaensemble/quality.yaml` (for
-example `npm test --silent` as the correctness command), each reported
-under a distinct `<axis>:cmd` name. The code still calls this component
-the quality gate, but its scope is narrower than a universal quality
-judge: missing Manifests, absent tools, unconfigured axes, and missing
-coverage data produce skipped axes rather than fabricated confidence.
-The check runs in the PostToolUse hook and never blocks the dispatch
-itself — the Deliverable has already been produced — but it surfaces
-findings to the Coordinator, which surfaces them to you, when output
-crosses a threshold.
+A Run that finishes with a reported success passes through a five-axis
+check. The files checked are the Manifest's declared deliverables, or,
+when it declares none, the files the Run touched. Python files run the
+built-in tool runners below; other files run the same five axes through
+the commands you configure under `axis_commands` in
+`.metaensemble/quality.yaml` (for example `npm test --silent` as the
+correctness command), each reported under a distinct `<axis>:cmd` name.
+The check never blocks the dispatch itself — the work has already been
+done — but when output crosses a threshold it shows you what it found
+and asks what to do with the Deliverable.
+
+The check says what it checked. Each axis reports one of four statuses:
+**passed**, **failed**, **not run** (the tool is missing, there was
+nothing for it to check, or it could not finish) or **disabled** (you
+turned it off). A Run counts as **verified** only when every enabled
+axis ran and passed. If some did not run, the Run is *partly verified*
+and the summary names them. An axis that did not run is never reported
+as a pass, and a success nobody checked is shown as `ok (reported)`.
 
 The five axes anchor to industry-standard sources:
 
-- **Correctness** — runs your project's pytest suite when the
-  Manifest declared `.py` deliverables. NOTIFY on one failure;
-  BLOCK on three or more.
+- **Correctness** — runs your project's pytest suite and reads its exit
+  status, not its wording. Exit 0 with at least one test is a pass. One
+  or two failures NOTIFY; three or more, or a run that did not complete
+  (a collection error, for example), BLOCK. No tests collected means the
+  axis did not run.
 - **Security** — runs `bandit` on the changed files. NOTIFY on any
   medium-severity finding; BLOCK on any high or critical, matching
   Snyk's default PR-check threshold.
@@ -438,32 +496,45 @@ The five axes anchor to industry-standard sources:
 - **Complexity** — runs `radon` and reports the per-function
   cyclomatic number. McCabe's stable threshold has been 10 since
   1976; functions above 10 NOTIFY, above 15 BLOCK.
-- **Coverage** — reads `coverage.py`'s last report. A drop of
-  five percentage points or absolute coverage below 80% (the floor
-  NISTIR 8397 settled on) BLOCKs.
+- **Coverage** — measured, not assumed: the test suite runs under
+  `coverage.py` in the same pass, so the figure belongs to this run.
+  Absolute line coverage below 80% (the floor NISTIR 8397 settled on)
+  BLOCKs; within five points above the floor NOTIFYs.
 
-The Coordinator surfaces the worst-of-axes verdict and four
+When the check flags a Deliverable you are shown the worst-of-axes
+verdict, the first finding of each axis that flagged it, and four
 structured options:
 
 ```
-## MetaEnsemble quality gate — block
-Deliverable from be-9c1 fails the quality gate.
-Failures: security: block, maintainability: notify.
-Findings:
-  - bandit B602 high in src/auth/login.py:42 — subprocess with shell=True
-  - bandit B105 medium in src/auth/login.py:18 — hardcoded password
-  - ruff F401 in src/auth/login.py:3 — unused import
+## MetaEnsemble quality gate — Run 01a279af-ff92-7660-bb02-a853c7f73a19
+Quality gate would BLOCK this Deliverable. Failures: security → block: high: subprocess_popen_with_shell_equals_true (login.py:42) (+1 more); maintainability → notify: F401: `os` imported but unused (login.py:3) (+2 more).
 
 Options:
-  1. Accept the Deliverable as-is, log the override
-  2. Send to peer review with the findings as the brief
-  3. Re-dispatch the Manifest with the findings folded in
-  4. Split the work, dispatch the remediation as its own Task
+  1. Accept the Deliverable as-is — log the override in the Ledger
+  2. Send to peer review — a second Executor of a different Role checks the findings
+  3. Re-dispatch with the findings folded into the Manifest's acceptance criteria
+  4. Split — dispatch the remediation as a separate Task
+
+The Principal's choice is recorded with: "$HOME/.metaensemble/runtime/bin/me-run" decide 01a279af-ff92-7660-bb02-a853c7f73a19 --gate quality --option <1-4>
 ```
 
-Install the optional runners with `pip install -e ".[quality]"`. Each
-axis skips gracefully if its tool is absent — the gate degrades to a
-partial check rather than failing closed. Override thresholds per
+After a dispatch the session waited on, this appears when the result
+arrives, and the Coordinator is given the same text, so you can answer
+in plain words and have it record your choice. A Run that ran in the
+background is recorded when the turn it ended in is over, so its verdict
+closes that turn's summary. The Coordinator is not given that one. Tell
+it which Run and which option, or record the choice yourself with the
+command the surface ends on.
+
+Accepting the Deliverable as it is (option 1) is written to the Ledger
+as a choice that overrode the gate, with what the gate had found. The
+other three are recorded as choices too; recording one dispatches
+nothing by itself.
+
+Install the optional runners with `pip install "metaensemble[quality]"`.
+An axis whose tool is absent is reported as not run — the check becomes
+partial and says so, rather than failing closed or passing silently.
+Tools installed in the project's own virtual environment are used first. Override thresholds per
 project in `.metaensemble/quality.yaml`; the shipped example file at
 `metaensemble/config/quality.example.yaml` documents the defaults and the
 industry sources they anchor on.
@@ -476,7 +547,9 @@ Stable Executor identities exist so that work picks up where it left off, across
 
 1. Note the Executor alias mentioned in a Deliverable (`arch-7b3`, `be-9c1`, etc.). The Coordinator names them in its synthesis.
 2. Next session, when you want to continue, type `/relaunch arch-7b3`.
-3. The Coordinator reconstructs the prior Brief and a summary of the prior Deliverable, then dispatches a new Run under that identity.
+3. The Coordinator reads the Executor's recorded history and a summary of its last report, then dispatches a new Run under that identity. As the Executor starts, it is also handed a short history of its own Runs, with pointers to the reports it wrote.
+
+What makes this work is that every Run leaves its report in the project. When an Executor does not write a Deliverable of its own, what it handed back is saved under your report root in `runs/<run_id>.md`, and the Run points at it.
 
 If you do not remember the alias, `/standup` or `/executors` will show you what is active. If the alias no longer appears, start fresh with a new Executor of the same Role — the Role specification still exists in `metaensemble/roles/` (or your project's `.metaensemble/roles/`), so the new Executor inherits the same capabilities.
 
@@ -487,7 +560,7 @@ If you do not remember the alias, `/standup` or `/executors` will show you what 
 Executors accumulate as you work. A solo Principal typically runs five to ten active Executors at any given time, not fifty. Two practices keep the roster manageable:
 
 - Aliases are short and Role-prefixed (`arch-7b3` rather than the full UUIDv7) so they sit in working memory the way colleagues' names do.
-- Use `/executors` to audit the roster periodically. Executors you no longer need can be retired by removing their Ledger entries directly. Automated sunset flagging at sixty days is a v0.2 feature.
+- Use `/executors` to audit the roster periodically. Executors you no longer need can be retired by removing their Ledger entries directly. Automated sunset flagging at sixty days is reserved for a later release.
 
 The day-to-day shape: when you start a new project or a new line of work, you spawn the Executors that work needs. As that work pauses or finishes, the Executors fall idle. Returning to the work a quarter later, either you relaunch what is still active or you start fresh against the same Role specifications. Continuity is by Executor for active work; by Role for projects you come back to after a break.
 
@@ -495,7 +568,7 @@ The day-to-day shape: when you start a new project or a new line of work, you sp
 
 ## When something feels off
 
-Reach for `metaensemble doctor` first — it walks eleven live checks (C1 and C6 are legacy SKIPs) and tells you which ones failed and how to fix them. Most operational issues map to one of the patterns below.
+Reach for `metaensemble doctor` first — it walks fifteen live checks (C1 and C6 are legacy SKIPs) and tells you which ones failed and how to fix them. Most operational issues map to one of the patterns below.
 
 If your project lives in an iCloud-synced directory (e.g., `~/Desktop/` with iCloud Desktop & Documents Sync enabled), consider excluding `.venv/` from iCloud sync. iCloud's conflict-resolution against rapid `pip install` file churn produces phantom duplicate files in `site-packages` (`architect 2.md`, `cli 2.py`, etc.); MetaEnsemble filters them correctly at catalog enumeration time and `metaensemble doctor` C11 surfaces them as a WARN, but they consume iCloud quota and slow installs.
 
@@ -505,12 +578,13 @@ If your project lives in an iCloud-synced directory (e.g., `~/Desktop/` with iCl
 The wheel install is missing or broken. Reinstall with `pip install --force-reinstall metaensemble` (or `pip install -e .` from a clone for development). The `No module named 'core'` form is a stale-install symptom from a pre-v0.1.0 layout; CHANGELOG's migration block has the one-shot purge-and-reinstall sequence. After reinstalling, re-run `metaensemble user-setup --layout={namespaced|top-level}` so the vendored runtime at `~/.metaensemble/runtime/` regenerates against the fresh package.
 
 **2. `/dispatch` produces a Deliverable but `/standup` reports zero Runs.**
-The hook chain is not firing. Two causes are likely:
+Three causes are likely:
+- The folder is not an adopted project, or was adopted with a version before 0.4.0. `metaensemble doctor` `C4` says which, and names the command: `metaensemble adopt`, or `metaensemble migrate`.
 - Your `~/.claude/settings.json` is missing MetaEnsemble's hook entries, or the runtime's tool name does not match a registered matcher. Run `metaensemble doctor` — `C2` will name the missing wiring. Re-running `metaensemble user-setup` rewrites the entries with both `Task` and `Agent` matchers (the runtime has been called both names across versions).
 - The settings.json change happened mid-session and the runtime cached the previous configuration. Close the session and open a new one in the same project, then try again.
 
 **3. A dispatch is blocked with `PreToolUse:Agent hook error`.**
-This is the cost-gate BLOCK rendering as a generic error. The structured options are persisted to `<project>/.metaensemble/state/blocks/<session>-<ts>.json`. Read the most recent file there; it carries `reason`, `estimated_tokens`, `estimated_pct_of_window`, `state` (`block`), `default` (`paused`), and the three options the Coordinator can present. NOTIFY decisions write the same shape to `<project>/.metaensemble/state/notifies/` with `default: proceed`. To proceed past a BLOCK, either lower the threshold in `~/.metaensemble/budgets.yaml` / `<project>/.metaensemble/budgets.yaml`, or split the Manifest to reduce the per-Run budget.
+This is the cost-gate BLOCK rendering as a generic error. The structured options are persisted to `<project>/.metaensemble/state/blocks/<session>-<ts>.json`. Read the most recent file there; it carries `reason`, `estimated_tokens`, `estimated_pct_of_window`, `state` (`block`), `default` (`paused`), the four options the Coordinator can present, and `run_id`, the id a choice is recorded under. NOTIFY decisions write the same shape to `<project>/.metaensemble/state/notifies/` with `default: proceed`. To proceed past a BLOCK, choose option 1: `metaensemble decide <run_id> --gate cost --option 1`, then send the same dispatch again. Splitting the Manifest, or changing a threshold in `~/.metaensemble/budgets.yaml` / `<project>/.metaensemble/budgets.yaml`, are the other ways.
 
 **4. A Manifest fails validation with a YAML parser error.**
 The PreToolUse hook prints the specific failing line and column. The most common cause is a string containing `:`, `→`, `#`, or quotes left unquoted. Wrap the value in double quotes and retry. The Manifest authoring rules in `metaensemble/skills/metaensemble-protocol/SKILL.md` go through this in detail.
@@ -548,9 +622,12 @@ python -m build --wheel
 
 `C12 FAIL` means the pinned interpreter has no `metaensemble` install at all (e.g. you uninstalled the package without running `user-teardown`). Same recovery, with an additional `pip install` step.
 
+**12. A dispatch is refused with `Manifest ... was not found`.**
+The dispatch names a Manifest with a `[manifest: hm-...]` marker, and no file of that name is in `<project>/.metaensemble/manifests/`. The gate reads a Manifest's budget, its `irreversible` declaration and its task from that file, so it does not start a dispatch whose Manifest it cannot read. Write the Manifest there, or correct the id, and send the dispatch again.
+
 ### Three diagnostic surfaces
 
-1. **`metaensemble doctor`** — eleven live checks (C1, C6 marked as legacy SKIP), action-oriented status line. Always your first stop.
+1. **`metaensemble doctor`** — fifteen live checks (C1, C6 marked as legacy SKIP), action-oriented status line. Always your first stop.
 2. **`.metaensemble/hooks/log.jsonl`** — structured error log written by every hook on failure. Each line is one event. The last 5–10 entries usually tell the story.
 3. **`/ledger recent --limit 20` or `metaensemble ledger recent --limit 20`** — what the system has been doing. If the recent Runs do not match the work you asked for, the problem is upstream of MetaEnsemble, in the conversation between you and the Coordinator. Surface it to the Coordinator and redirect.
 
@@ -562,12 +639,14 @@ python -m build --wheel
 
 If MetaEnsemble has left your machine in a state you do not want to keep, every command supports `--dry-run` so you can see the plan before it runs:
 
-- `metaensemble reconcile --older-than-minutes 0` — **run this first if a dispatch was interrupted, budget-killed, or left files under `.metaensemble/state/pending/`**. It records every stranded sidecar as an `interrupted` (or, when transcript evidence is available, `budget_exceeded`) Run so the Ledger stays truthful before you remove state. Defaults to zero minutes so every sidecar is reconciled immediately; use a larger threshold if you want to spare recent dispatches.
+- `metaensemble reconcile --older-than-minutes 0` — **run this first if a dispatch was killed or left files under `.metaensemble/state/pending/`**. It closes the record of every pending Run as `unknown` (or `budget_exceeded`, when the transcript shows a budget kill), keeping the report of its last stop when it had one, so the Ledger says what is known before you remove state. Defaults to zero minutes so every pending record is closed immediately; use a larger threshold if you want to spare recent dispatches.
+- `metaensemble backup` — take a checked snapshot of the Ledger before anything destructive. `metaensemble restore <snapshot>` puts it back.
+- `metaensemble migrate --rollback` — undo a migration from an earlier version: the Ledger is restored from the snapshot the migration took, and the Runs recorded since are kept in a snapshot of their own.
 - `metaensemble unadopt` from the project where you installed — reverses every install action in that project, strips the managed `.metaensemble/` block from the project's `.gitignore`, restores any converted agents from backup, and prints a residue report naming everything that survived. The project's `.metaensemble/` (Ledger, manifests, briefs, inspection outputs) is preserved so re-adoption is cheap.
 - `metaensemble unadopt --purge-state` — above plus delete `<project>/.metaensemble/` entirely. Use when you are done with MetaEnsemble in this project but keeping it on the machine for other projects.
 - `metaensemble user-teardown` — remove the user-level integration: managed `~/.claude/` symlinks, hook entries, statusline. Other projects' `.metaensemble/` stays intact.
 - `metaensemble user-teardown --purge-state` — above plus delete `~/.metaensemble/` entirely: the vendored runtime (`runtime/`, `runtime-versions/`), user-layer Roles, install records, and the runtime-rate-limit cache.
-- **Full rollback**: run `metaensemble reconcile --older-than-minutes 0` first (so the Ledger captures any stranded sidecars), then `metaensemble unadopt --purge-state` in each adopted project, then `metaensemble user-teardown --purge-state`. The Python package remains installed unless you also run `pip uninstall metaensemble`.
+- **Full rollback**: run `metaensemble reconcile --older-than-minutes 0` first (so the Ledger records any pending Runs), then `metaensemble unadopt --purge-state` in each adopted project, then `metaensemble user-teardown --purge-state`. The Python package remains installed unless you also run `pip uninstall metaensemble`.
 - `metaensemble export-agents` — reverse-converts every Role under `~/.metaensemble/roles/` and `<project>/.metaensemble/roles/` back into Claude Code agent files at `~/.claude/agents/`. Use `--overwrite` if you want it to replace files already there. This is the documented escape hatch and does not depend on the install's backups directory.
 - Manual rollback — every install creates `<project>/.metaensemble/backups/<timestamp>/` with a `plan.json` and copies of every file the install moved. You can read the plan and undo it by hand.
 
@@ -579,7 +658,8 @@ If MetaEnsemble has left your machine in a state you do not want to keep, every 
 
 Several surfaces exist for auditability rather than daily attention. You will see them if you look, but they are not part of the daily flow:
 
-- **Briefs** in `.metaensemble/briefs/*.json` are the wire format Executors use to talk to each other. You are not in this conversation.
+- **Run reports** under your report root's `runs/` folder are what each Executor handed back, saved so that a later dispatch can be pointed to them. The Deliverables are the ones written for you.
+- **Snapshots** in `.metaensemble/snapshots/` are checked copies of the Ledger, taken by `backup` and by `migrate`. They can be deleted when you no longer need to go back.
 - **Manifest YAML files** in `.metaensemble/manifests/*.yaml` are the typed contracts the Coordinator writes for Executors. They are specs, not reports.
 - **The SQLite Ledger** at `.metaensemble/state/department.db` is where every Run lands for accountability. Query it through the slash commands; do not open it directly unless you are investigating something specific.
 - **Hook scripts** in `metaensemble/hooks/` are infrastructure. They run automatically on every lifecycle event; you do not invoke them.

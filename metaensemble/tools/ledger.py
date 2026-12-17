@@ -11,6 +11,8 @@ Usage:
     python -m metaensemble.tools.ledger by-executor <executor_id_or_alias> [--limit N]
     python -m metaensemble.tools.ledger by-task <task_id> [--limit N]
     python -m metaensemble.tools.ledger window <window_id>
+    python -m metaensemble.tools.ledger decisions [--limit N]
+    python -m metaensemble.tools.ledger export [-o FILE]
 """
 from __future__ import annotations
 
@@ -22,10 +24,22 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent))
 
 from metaensemble.hooks._common import (  # noqa: E402
     db_path,
-    jsonl_path,
     migration_sql,
+    state_dir,
 )
-from metaensemble.lib.ledger import Ledger, Run  # noqa: E402
+from metaensemble.lib.continuity import (  # noqa: E402
+    ESTIMATE_LEGEND,
+    FLOOR_LEGEND,
+    REPORTED_LEGEND,
+    UNCONFIRMED_LEGEND,
+    claims_without_an_end,
+    outcome_label,
+    pending_line,
+    token_caveat,
+    tokens_mark,
+)
+from metaensemble.lib.decisions import format_decisions  # noqa: E402
+from metaensemble.lib.ledger import ESTIMATE, FLOOR, Ledger, Run, tokens_are  # noqa: E402
 
 
 def _format_runs(runs: list[Run]) -> str:
@@ -41,16 +55,33 @@ def _format_runs(runs: list[Run]) -> str:
             f"| `{r.executor_id[:8]}...` "
             f"| {r.task_id} "
             f"| {r.model} "
-            f"| {r.tokens_in:,} / {r.tokens_out:,} "
+            f"| {tokens_mark(r)}{r.tokens_in:,} / {r.tokens_out:,} "
             f"| {r.window_id} "
-            f"| {r.outcome} |"
+            f"| {outcome_label(r)} |"
         )
+    # Only the notes the table needs: each explains a mark or a label in it.
+    notes = []
+    if any(r.outcome == "ok" and r.verified_state != "verified" for r in runs):
+        notes.append(REPORTED_LEGEND)
+    if any(claims_without_an_end(r) for r in runs):
+        notes.append(UNCONFIRMED_LEGEND)
+    kinds = {tokens_are(r.tokens_source) for r in runs}
+    if FLOOR in kinds:
+        notes.append(FLOOR_LEGEND)
+    if ESTIMATE in kinds:
+        notes.append(ESTIMATE_LEGEND)
+    for note in notes:
+        lines.extend(["", note])
     return "\n".join(lines)
 
 
 def _cmd_recent(ledger: Ledger, args) -> str:
     runs = ledger.get_recent_runs(limit=args.limit)
-    return f"## Recent runs (limit {args.limit})\n\n" + _format_runs(runs)
+    out = f"## Recent runs (limit {args.limit})\n\n" + _format_runs(runs)
+    pending = pending_line(state_dir())
+    if pending:
+        out += f"\n\n{pending}"
+    return out
 
 
 def _cmd_by_executor(ledger: Ledger, args) -> str:
@@ -82,7 +113,32 @@ def _cmd_window(ledger: Ledger, args) -> str:
         f"- Tokens out: {summary.total_tokens_out:,}",
         f"- Total: {summary.total_tokens_in + summary.total_tokens_out:,}",
     ]
+    caveat = token_caveat(summary.floor_runs, summary.estimated_runs)
+    if caveat:
+        lines.append(f"- Token figures: {caveat}")
     return "\n".join(lines)
+
+
+def _cmd_decisions(ledger: Ledger, args) -> str:
+    """What the Principal chose at the gates, newest first."""
+    decisions = ledger.get_recent_decisions(limit=args.limit)
+    return f"## Decisions (limit {args.limit})\n\n" + format_decisions(decisions)
+
+
+def _cmd_export(ledger: Ledger, args) -> str:
+    """Write every Run as one JSON object per line.
+
+    A copy for reading and analysis, made on request. It holds Runs only, so
+    it is not a backup of the Ledger; `metaensemble backup` is.
+    """
+    if args.output:
+        target = Path(args.output)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with target.open("w") as handle:
+            count = ledger.export_runs(handle)
+        return f"Exported {count} Run(s) to {target}"
+    ledger.export_runs(sys.stdout)
+    return ""
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -107,13 +163,22 @@ def main(argv: list[str] | None = None) -> int:
     p_window.add_argument("window")
     p_window.set_defaults(func=_cmd_window)
 
+    p_decisions = sub.add_parser("decisions", help="What the Principal chose at the cost gate and the quality gate")
+    p_decisions.add_argument("--limit", type=int, default=20)
+    p_decisions.set_defaults(func=_cmd_decisions)
+
+    p_export = sub.add_parser("export", help="Write every Run as JSON lines (not a backup; see `metaensemble backup`)")
+    p_export.add_argument("-o", "--output", default=None, help="File to write (default: standard output)")
+    p_export.set_defaults(func=_cmd_export)
+
     args = parser.parse_args(argv)
 
-    ledger = Ledger(db_path=db_path(), jsonl_path=jsonl_path())
+    ledger = Ledger(db_path=db_path())
     ledger.initialize(migration_sql())
     output = args.func(ledger, args)
     ledger.close()
-    print(output)
+    if output:
+        print(output)
     return 0
 
 

@@ -5,7 +5,7 @@ affordable given window pressure and run size. The quality gate decides
 whether the Deliverable an Executor *produced* clears five quality axes
 the productive-engineering literature has converged on:
 
-    Axis 1 — correctness        (pytest exit code)
+    Axis 1 — correctness        (the test command's exit status)
     Axis 2 — security           (bandit + pip-audit)
     Axis 3 — maintainability    (ruff)
     Axis 4 — complexity         (radon cyclomatic)
@@ -22,10 +22,11 @@ The gate fires as a PostToolUse hook on the Agent tool. Quality is a
 property of *output*, so the gate cannot evaluate before the Run
 completes; that is the inversion of the cost gate's pre-flight check.
 
-For tool-absent axes (no bandit installed, no ruff installed, etc.) the
-runner returns None and the aggregator simply skips that axis. The gate
-state is still computed from the remaining axes. This keeps the gate
-useful for users who have not installed the full toolchain.
+Every axis carries a status of its own: `passed`, `failed`, `not_run` (with
+the reason: tool not installed, no files in scope, timed out) or `disabled`.
+An axis that did not run never counts as clear. The gate state is computed
+from the axes that ran, and `verified_state` says how far the result goes:
+`verified` only when every enabled axis ran and passed.
 
 See ARCHITECTURE.md §10 for the design choices below; the defaults
 encoded in `metaensemble/lib/config.py` anchor on SonarQube, Snyk, NISTIR
@@ -39,6 +40,20 @@ from typing import Iterable
 from metaensemble.lib.cost_gate import GateState
 
 
+# --- Axis statuses ------------------------------------------------------
+
+STATUS_PASSED = "passed"
+STATUS_FAILED = "failed"
+STATUS_NOT_RUN = "not_run"
+STATUS_DISABLED = "disabled"
+
+# How far a gate result goes. Mirrors the Ledger's `verified_state` column.
+VERIFIED = "verified"          # every enabled axis ran and passed
+VERIFIED_FAILED = "failed"     # an axis ran and did not pass
+VERIFIED_PARTIAL = "partial"   # nothing failed, but an enabled axis did not run
+VERIFIED_NOT_RUN = "not_run"   # no axis ran
+
+
 # --- Decision objects ---------------------------------------------------
 
 @dataclass(frozen=True)
@@ -48,12 +63,32 @@ class QualityAxis:
     `state` is its individual verdict; `findings` are short human-readable
     strings the BLOCK surface can show; `raw` carries the numeric value
     (defect count, complexity number, coverage percentage) for telemetry.
+
+    `status` says whether the check ran at all: `passed`, `failed`, `not_run`
+    or `disabled`. When it is not given it is derived: an axis whose state is
+    NOTIFY or BLOCK ran and failed; an AUTO axis with no `raw` value did not
+    run; an AUTO axis with one ran and passed.
     """
 
     name: str
     state: GateState
     findings: tuple[str, ...] = ()
     raw: float | None = None
+    status: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.status is None:
+            if self.state != GateState.AUTO:
+                derived = STATUS_FAILED
+            elif self.raw is None:
+                derived = STATUS_NOT_RUN
+            else:
+                derived = STATUS_PASSED
+            object.__setattr__(self, "status", derived)
+
+    @property
+    def ran(self) -> bool:
+        return self.status in (STATUS_PASSED, STATUS_FAILED)
 
 
 @dataclass(frozen=True)
@@ -71,6 +106,7 @@ class QualityGateDecision:
     axes: tuple[QualityAxis, ...]
     options: tuple[dict, ...] = ()
     summary: str = ""
+    verified_state: str = VERIFIED_NOT_RUN
 
 
 # --- Aggregation -------------------------------------------------------
@@ -83,12 +119,25 @@ _STATE_RANK = {
 
 
 def worst_state(axes: Iterable[QualityAxis]) -> GateState:
-    """Pick the worst state across axes. Empty iterable returns AUTO."""
+    """Pick the worst state across the axes that ran. None ran: AUTO."""
     worst = GateState.AUTO
     for axis in axes:
         if _STATE_RANK[axis.state] > _STATE_RANK[worst]:
             worst = axis.state
     return worst
+
+
+def verified_state_of(axes: Iterable[QualityAxis]) -> str:
+    """How far the gate result goes, from the per-axis statuses."""
+    axes = tuple(axes)
+    ran = [a for a in axes if a.ran]
+    if not ran:
+        return VERIFIED_NOT_RUN
+    if any(a.status == STATUS_FAILED for a in ran):
+        return VERIFIED_FAILED
+    if any(a.status == STATUS_NOT_RUN for a in axes):
+        return VERIFIED_PARTIAL
+    return VERIFIED
 
 
 # Standard option set the gate surfaces to the Principal. The cost gate
@@ -115,12 +164,46 @@ _QUALITY_OPTIONS = (
 )
 
 
-def _format_summary(state: GateState, axes: tuple[QualityAxis, ...]) -> str:
-    """Build a tight English summary for the Coordinator to read out."""
-    if state == GateState.AUTO:
-        return "Quality gate: all configured axes clear."
+# The same list under the name other modules use. The option numbers are the
+# ones `lib/ledger.py` maps to choices in `DECISION_CHOICES`.
+QUALITY_OPTIONS = _QUALITY_OPTIONS
 
-    failed = [a for a in axes if a.state != GateState.AUTO]
+
+def _not_run_note(axes: tuple[QualityAxis, ...]) -> str:
+    """Name each axis that did not run, with its reason."""
+    pieces = []
+    for a in axes:
+        if a.status != STATUS_NOT_RUN:
+            continue
+        reason = a.findings[0] if a.findings else "no reason recorded"
+        pieces.append(f"{a.name} ({reason})")
+    return "; ".join(pieces)
+
+
+def _format_summary(state: GateState, axes: tuple[QualityAxis, ...]) -> str:
+    """Build a tight English summary for the Coordinator to read out.
+
+    It says what ran and what did not. It never reports a check that did not
+    run as passed.
+    """
+    ran = [a for a in axes if a.ran]
+    skipped = _not_run_note(axes)
+
+    if not ran:
+        if skipped:
+            return f"Quality gate did not run. Not run: {skipped}."
+        return "Quality gate did not run: no axis is enabled."
+
+    if state == GateState.AUTO:
+        names = ", ".join(a.name for a in ran)
+        if skipped:
+            return (
+                f"Quality gate: {len(ran)} axis(es) ran and passed ({names}). "
+                f"Not run: {skipped}."
+            )
+        return f"Quality gate: every enabled axis ran and passed ({names})."
+
+    failed = [a for a in ran if a.state != GateState.AUTO]
     pieces = []
     for a in failed:
         if a.findings:
@@ -130,10 +213,11 @@ def _format_summary(state: GateState, axes: tuple[QualityAxis, ...]) -> str:
         else:
             pieces.append(f"{a.name} → {a.state.value}")
     body = "; ".join(pieces)
+    tail = f" Not run: {skipped}." if skipped else ""
 
     if state == GateState.BLOCK:
-        return f"Quality gate would BLOCK this Deliverable. Failures: {body}."
-    return f"Quality gate would NOTIFY. Concerns: {body}."
+        return f"Quality gate would BLOCK this Deliverable. Failures: {body}.{tail}"
+    return f"Quality gate would NOTIFY. Concerns: {body}.{tail}"
 
 
 def build_decision(axes: tuple[QualityAxis, ...]) -> QualityGateDecision:
@@ -144,7 +228,7 @@ def build_decision(axes: tuple[QualityAxis, ...]) -> QualityGateDecision:
     longer hides the choice surface, it just defaults to "proceed" rather
     than pausing.
     """
-    state = worst_state(axes)
+    state = worst_state(a for a in axes if a.ran)
     options = _QUALITY_OPTIONS if state != GateState.AUTO else ()
     summary = _format_summary(state, axes)
     return QualityGateDecision(
@@ -152,4 +236,5 @@ def build_decision(axes: tuple[QualityAxis, ...]) -> QualityGateDecision:
         axes=axes,
         options=options,
         summary=summary,
+        verified_state=verified_state_of(axes),
     )

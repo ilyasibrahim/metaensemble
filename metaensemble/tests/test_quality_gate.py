@@ -53,10 +53,32 @@ def test_worst_state_block_wins_over_notify():
 
 
 def test_build_decision_auto_has_no_options():
-    decision = build_decision((QualityAxis("a", GateState.AUTO),))
+    decision = build_decision((QualityAxis("a", GateState.AUTO, raw=0.0),))
     assert decision.state == GateState.AUTO
     assert decision.options == ()
-    assert "all configured axes clear" in decision.summary
+    assert "every enabled axis ran and passed" in decision.summary
+    assert decision.verified_state == "verified"
+
+
+def test_build_decision_never_calls_an_unrun_axis_clear():
+    """An AUTO axis with no measurement did not run. It is not a pass."""
+    decision = build_decision((
+        QualityAxis("a", GateState.AUTO, ("no Python files in scope",)),
+        QualityAxis("b", GateState.AUTO, ("ruff not installed",)),
+    ))
+    assert decision.state == GateState.AUTO
+    assert "did not run" in decision.summary and "clear" not in decision.summary
+    assert "ruff not installed" in decision.summary
+    assert decision.verified_state == "not_run"
+
+
+def test_build_decision_partial_when_some_axes_did_not_run():
+    decision = build_decision((
+        QualityAxis("a", GateState.AUTO, ("3 test(s) passed",), raw=0.0),
+        QualityAxis("b", GateState.AUTO, ("bandit not installed",)),
+    ))
+    assert decision.verified_state == "partial"
+    assert "Not run: b (bandit not installed)" in decision.summary
 
 
 def test_build_decision_notify_has_options():
@@ -219,7 +241,8 @@ def test_correctness_disabled_returns_auto(tmp_path):
 def test_coverage_skipped_when_no_dot_coverage_file(tmp_path, axis_default):
     axis = run_coverage([tmp_path / "x.py"], axis_default, tmp_path)
     assert axis.state == GateState.AUTO
-    assert any(".coverage file not found" in f for f in axis.findings)
+    assert axis.status == "not_run"
+    assert any("no coverage data" in f for f in axis.findings)
 
 
 def test_coverage_disabled_returns_auto(tmp_path):

@@ -646,3 +646,262 @@ def test_c13_registered_in_run_doctor(tmp_path, monkeypatch):
 
     assert any(r.check_id == "C13" for r in report.results)
     assert "C13" in render_report(report)
+
+
+# --- The project the checks look at, and its adoption ----------------------
+
+
+def _init_project(folder: Path) -> Path:
+    """A project adopted with this version, by the command that does it."""
+    folder.mkdir(parents=True, exist_ok=True)
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(REPO_ROOT)
+    subprocess.run(
+        [sys.executable, "-m", "metaensemble.cli", "init"],
+        capture_output=True, text=True, env=env, cwd=str(folder), check=True,
+    )
+    return folder
+
+
+def test_c4_from_a_subfolder_looks_at_the_project(tmp_path, monkeypatch):
+    """The checks answer for the project, wherever in it they are run from."""
+    project = _init_project(tmp_path / "proj")
+    sub = project / "src" / "deep"
+    sub.mkdir(parents=True)
+    monkeypatch.chdir(sub)
+
+    result = check_project_state()
+
+    assert result.status == "OK"
+    assert str(project / ".metaensemble" / "state") in result.detail
+    assert "Adopted " in result.detail
+    assert not (sub / ".metaensemble").exists()
+
+
+def test_c4_points_a_project_from_an_earlier_version_at_migrate(tmp_path, monkeypatch):
+    from metaensemble.tests.test_migration import _legacy_project
+
+    project = _legacy_project(tmp_path)
+    monkeypatch.chdir(project)
+
+    result = check_project_state()
+
+    assert result.status == "WARN"
+    assert "adopted by an earlier version" in result.detail
+    assert "metaensemble migrate" in result.remediation
+    report = render_report(run_doctor())
+    assert "Run `metaensemble migrate` from your project root" in report
+
+
+def test_c4_a_state_folder_alone_is_not_a_project(tmp_path, monkeypatch):
+    from metaensemble.tests.test_migration import _legacy_ledger
+
+    _legacy_ledger(tmp_path / ".metaensemble" / "state" / "department.db")
+    monkeypatch.chdir(tmp_path)
+
+    result = check_project_state()
+
+    assert result.status == "WARN"
+    assert "no adoption record" in result.detail
+
+
+def test_c2_names_the_registrations_this_version_adds(monkeypatch, tmp_path):
+    """Settings written by an earlier version lack hooks this one registers."""
+    from metaensemble.lib import doctor
+    from metaensemble.lib.installer import _metaensemble_hook_entries
+
+    entries = _metaensemble_hook_entries()
+    for event in ("SessionEnd", "SubagentStart", "PostToolUseFailure"):
+        entries.pop(event)
+    settings_path = tmp_path / "settings.json"
+    settings_path.write_text(json.dumps({"hooks": entries}))
+    monkeypatch.setattr(doctor, "_claude_settings_path", lambda: settings_path)
+
+    result = doctor.check_hook_wiring()
+
+    assert result.status == "WARN"
+    assert "SessionEnd → session_end.py" in result.detail
+    assert "SubagentStart → subagent_start.py" in result.detail
+    assert "metaensemble user-setup" in result.remediation
+
+    settings_path.write_text(json.dumps({"hooks": _metaensemble_hook_entries()}))
+    assert doctor.check_hook_wiring().status == "OK"
+
+
+# --- C10: Runs closed without evidence --------------------------------------
+
+
+def test_c10_warns_on_runs_closed_with_nothing_showing_how(tmp_path, monkeypatch):
+    from metaensemble.lib.ledger import Run
+
+    monkeypatch.chdir(tmp_path)
+    ledger = _seed_project_ledger(tmp_path)
+    now = datetime.now(timezone.utc).isoformat()
+    common = dict(executor_id="exec-1", task_id="task-1", model="sonnet", tokens_in=1, tokens_out=0,
+                  window_id="w", started_ts=now, ended_ts=now)
+    # Seen to end with its session: an observed end, and not a recording problem.
+    ledger.append_run(Run(run_id="run-seen", outcome="interrupted", end_evidence="session_end", **common))
+    ledger.close()
+    assert check_ledger_recording_health().status == "OK"
+
+    ledger = _seed_project_ledger(tmp_path)
+    ledger.append_run(Run(run_id="run-unseen", outcome="unknown", end_evidence="not_listed",
+                          failure_reason="the runtime no longer lists the Run and no stop was observed",
+                          **common))
+    ledger.close()
+
+    result = check_ledger_recording_health()
+
+    assert result.status == "WARN"
+    assert "run-unseen" in result.detail and "run-seen" not in result.detail
+
+
+# --- C14: state outside adopted projects -------------------------------------
+
+
+def test_c14_lists_strays_and_unmigrated_projects_and_changes_nothing(tmp_path, monkeypatch):
+    import hashlib
+
+    from metaensemble.lib import doctor
+    from metaensemble.tests.test_migration import LEGACY_RUNS, _legacy_ledger, _legacy_project
+
+    project = _init_project(tmp_path / "workspace" / "proj")
+    stray = project / "app"
+    _legacy_ledger(stray / ".metaensemble" / "state" / "department.db", runs=LEGACY_RUNS[:2])
+    (tmp_path / "workspace" / ".metaensemble" / "state").mkdir(parents=True)
+    unmigrated = _legacy_project(project / "vendor", name="tool")
+
+    def files(folder: Path) -> dict[str, str]:
+        return {p.relative_to(folder).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
+                for p in sorted(folder.rglob("*")) if p.is_file()}
+
+    before = {folder: files(folder) for folder in (stray, tmp_path / "workspace" / ".metaensemble", unmigrated)}
+    monkeypatch.chdir(project / "app")   # a subfolder: the answer is the project's
+
+    result = doctor.check_state_outside_projects()
+
+    assert result.check_id == "C14" and result.status == "WARN"
+    assert "2 state folder(s)" in result.detail
+    assert f"{stray.resolve()} (inside this project; holds 2 Run(s))" in result.detail
+    assert "above this project; holds no Runs" in result.detail
+    assert "1 other project(s) adopted by an earlier version" in result.detail
+    assert "Nothing listed here is changed automatically." in result.remediation
+    assert {folder: files(folder) for folder in before} == before
+
+
+def test_c14_is_ok_with_nothing_to_report(tmp_path, monkeypatch):
+    from metaensemble.lib import doctor
+
+    project = _init_project(tmp_path / "proj")
+    monkeypatch.chdir(project)
+    assert doctor.check_state_outside_projects().status == "OK"
+
+    elsewhere = tmp_path / "not-a-project"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+    assert doctor.check_state_outside_projects().status == "OK"
+    assert list(elsewhere.iterdir()) == []
+
+
+# --- C15: the launcher --------------------------------------------------------
+
+
+def test_c15_launcher_isolation(isolated_home):
+    from metaensemble.lib import doctor
+    from metaensemble.lib.installer import _runner_text
+
+    assert doctor.check_launcher_isolation().status == "SKIP"
+
+    runner = isolated_home / ".metaensemble" / "runtime" / "bin" / "me-run"
+    runner.parent.mkdir(parents=True)
+    runner.write_text('#!/bin/sh\nexec /usr/bin/python3 -m metaensemble.cli "$@"\n')
+    old = doctor.check_launcher_isolation()
+    assert old.status == "WARN" and "metaensemble user-setup" in old.remediation
+
+    runner.write_text(_runner_text("/usr/bin/python3"))
+    assert doctor.check_launcher_isolation().status == "OK"
+
+
+# --- C16: markers from earlier versions ---------------------------------------
+
+
+def test_c16_fix_removes_only_markers_that_are_dead(tmp_path, isolated_home):
+    from metaensemble.lib import doctor
+    from metaensemble.tests.test_migration import _legacy_project
+
+    assert doctor.check_leftover_markers().status == "OK"
+
+    on_this_version = _init_project(tmp_path / "current")
+    on_an_earlier_one = _legacy_project(tmp_path, name="earlier")
+    markers = isolated_home / ".metaensemble" / "state" / "active-dispatches"
+    markers.mkdir(parents=True)
+    (markers / "gone.json").write_text(json.dumps({"project_root": str(tmp_path / "deleted")}))
+    (markers / "current.json").write_text(json.dumps({"project_root": str(on_this_version)}))
+    (markers / "earlier.json").write_text(json.dumps({"project_root": str(on_an_earlier_one)}))
+
+    found = doctor.check_leftover_markers()
+    assert found.status == "WARN" and "3 dispatch marker(s)" in found.detail
+    assert "1 point at a project still on an earlier version" in found.detail
+    assert sorted(p.name for p in markers.iterdir()) == ["current.json", "earlier.json", "gone.json"]
+
+    fixed = doctor.check_leftover_markers(fix=True)
+    assert "Removed 2 dispatch marker(s)" in fixed.detail and fixed.status == "WARN"
+    assert sorted(p.name for p in markers.iterdir()) == ["earlier.json"]
+
+
+# --- C17: the runtime version ---------------------------------------------------
+
+
+def test_c17_reads_the_runtime_version_from_recorded_runs(tmp_path, monkeypatch):
+    from metaensemble.lib import doctor
+    from metaensemble.lib.compat import TESTED_RUNTIME_VERSIONS
+    from metaensemble.lib.ledger import Run
+
+    monkeypatch.chdir(tmp_path)
+    assert doctor.check_runtime_version().status == "OK"            # nothing to read
+
+    def record(run_id: str, version: str, minute: int) -> None:
+        ledger = _seed_project_ledger(tmp_path)
+        stamp = f"2026-12-02T10:{minute:02d}:00+00:00"
+        ledger.append_run(Run(
+            run_id=run_id, executor_id="exec-1", task_id="task-1", model="sonnet", tokens_in=1,
+            tokens_out=1, window_id="w", started_ts=stamp, ended_ts=stamp, outcome="ok",
+            runtime_version=version,
+        ))
+        ledger.close()
+
+    tested = TESTED_RUNTIME_VERSIONS[0]
+    record("run-1", tested, 1)
+    result = doctor.check_runtime_version()
+    assert result.status == "OK" and "produced the most recent Run here" in result.detail
+
+    major, minor, patch = tested.split(".")
+    record("run-2", f"{major}.{minor}.{int(patch) + 9}", 2)
+    result = doctor.check_runtime_version()
+    assert result.status == "OK" and "was not tested" in result.detail and "`unknown`" in result.detail
+
+    record("run-3", f"{int(major) + 1}.0.0", 3)
+    result = doctor.check_runtime_version()
+    assert result.status == "WARN" and "different release line" in result.detail
+
+
+def test_every_check_is_registered(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    ids = [r.check_id for r in run_doctor().results]
+    assert ids == [f"C{n}" for n in range(1, 18)]
+
+
+def test_c4_names_an_adoption_record_from_elsewhere(tmp_path, monkeypatch):
+    project = tmp_path / "cloned"
+    meta = project / ".metaensemble"
+    _init_project(project)
+    record = json.loads((meta / "adoption.json").read_text())
+    record["adoption_id"] = "made-somewhere-else"
+    (meta / "adoption.json").write_text(json.dumps(record))
+    monkeypatch.chdir(project)
+
+    result = check_project_state()
+
+    assert result.status == "WARN"
+    assert "was not made on this machine" in result.detail
+    assert "metaensemble adopt" in result.remediation and "quality.yaml" in result.remediation

@@ -157,6 +157,9 @@ def test_recent_runs_shape_and_order(seeded):
         "tokens_in", "tokens_out", "window_id",
         "started_ts", "ended_ts", "outcome", "failure_reason",
         "brief_in_path", "brief_out_path", "deliverable_path",
+        "reported_outcome", "runtime_outcome", "verified_state",
+        "end_evidence", "end_exact", "ended_ts_is", "tokens_source", "tokens_are",
+        "writer_version", "runtime_version",
     }
     assert first["outcome"] == "ok"
 
@@ -293,6 +296,53 @@ def test_window_burn_absent_ledger_still_scoped(empty_state):
     assert "%" not in burn["scope"]
 
 
+def test_window_burn_says_how_many_figures_are_not_the_whole_run(seeded):
+    """The totals are sums. With a floor among them they are a floor too, and
+    the answer says how many there are, so that no reader takes it for exact."""
+    burn = queries.window_burn(seeded.current_window)
+    assert (burn["floor_runs"], burn["estimated_runs"]) == (0, 0)      # Runs that carry no label are not counted
+
+    ledger = Ledger(db_path=seeded.state_dir / "department.db")
+    for run_id, source in (
+        ("rW1", "transcript"), ("rF1", "transcript_partial"), ("rF2", "result_last_request"), ("rE1", "estimate"),
+    ):
+        ledger.append_run(_run(
+            run_id=run_id, window_id=seeded.current_window, tokens_source=source,
+            runtime_outcome="completed", end_evidence="tool_result", end_exact=1,
+        ))
+    ledger.close()
+
+    burn = queries.window_burn(seeded.current_window)
+    assert burn["run_count"] == 7
+    assert (burn["floor_runs"], burn["estimated_runs"]) == (2, 1)
+    by_id = {row["run_id"]: row for row in queries.recent_runs(limit=20)}
+    assert [by_id[r]["tokens_are"] for r in ("rW1", "rF1", "rF2", "rE1", "rA3")] == [
+        "whole_run", "floor", "floor", "estimate", None,
+    ]
+
+
+def test_window_burn_absent_ledger_counts_nothing(empty_state):
+    burn = queries.window_burn()
+    assert (burn["floor_runs"], burn["estimated_runs"]) == (0, 0)
+
+
+def test_window_burn_reads_a_ledger_an_earlier_version_wrote(tmp_path, monkeypatch):
+    """The read-only server does not bring a Ledger up to date. One written by
+    an earlier version has no label column, and its window is still answered."""
+    from metaensemble.tests.test_migration import _legacy_ledger
+
+    state_dir = tmp_path / ".metaensemble" / "state"
+    _legacy_ledger(state_dir / "department.db")
+    monkeypatch.setenv("METAENSEMBLE_STATE_DIR", str(state_dir))
+
+    burn = queries.window_burn("2026-07-02T05")
+    assert "error" not in burn
+    assert burn["run_count"] == 6
+    assert burn["tokens_in"] == 1200 + 90 + 5_000_000_000 + 77 + 0 + 10
+    assert (burn["floor_runs"], burn["estimated_runs"]) == (0, 0)
+    assert all(row["tokens_are"] is None and row["ended_ts_is"] is None for row in queries.recent_runs(limit=20))
+
+
 # --- ledger_stats ---------------------------------------------------------
 
 
@@ -320,3 +370,16 @@ def test_clamp_limit_bounds():
     assert queries._clamp_limit(0) == 1
     assert queries._clamp_limit(50) == 50
     assert queries._clamp_limit("not-an-int") == 1
+
+
+def test_outside_an_adopted_project_the_answer_is_empty_and_says_why(tmp_path, monkeypatch):
+    """No project is not the same as no Runs, and must not read like it."""
+    monkeypatch.delenv("METAENSEMBLE_STATE_DIR", raising=False)
+    monkeypatch.delenv("CLAUDE_PROJECT_DIR", raising=False)
+    monkeypatch.chdir(tmp_path)
+
+    assert queries.recent_runs() == []
+    stats = queries.ledger_stats()
+    assert stats["total_runs"] == 0
+    assert "not inside a project that has adopted MetaEnsemble" in stats["note"]
+    assert list(tmp_path.iterdir()) == [], "a read created state in a folder that never adopted the framework"

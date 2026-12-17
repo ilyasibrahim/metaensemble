@@ -1,21 +1,26 @@
 #!/usr/bin/env python3
-"""PostToolUse hook for Task invocations.
+"""PostToolUse hook for dispatches.
 
-PostToolUse completes the Run record that PreToolUse stamped. It reads
-the pending-Run sidecar by session id, fills in the end-of-Run fields
-(`ended_ts`, `tokens_out`, `outcome`, `deliverable_path`), writes the
-completed Run to the Ledger, and removes the sidecar.
+Handles three things the runtime reports after a dispatch:
 
-If no sidecar exists for this session — for example, because PreToolUse
-blocked the Task or because the runtime invoked PostToolUse without a
-matching PreToolUse — this hook logs the omission and exits 0. It never
-blocks PostToolUse; the agent runtime has already produced the user-
-visible result.
+- **The dispatch's own result** (`Task` or `Agent`). A background launch
+  (`status: async_launched`) only tells us the runtime's id for the subagent;
+  it is bound to the pending Run and nothing is written yet. Any other result
+  is the delivered outcome of a dispatch the session waited on, and the Run is
+  written now.
+- **A failed dispatch** (`PostToolUseFailure`). The Run is written as failed,
+  with the runtime's error as the evidence.
+- **A handed-back report** (`SubagentHandback`). The report is stored on the
+  pending Run of the subagent that made the call.
+
+The result finds its Run by `tool_use_id`. It is never matched to "the newest
+pending Run of the session": two dispatches in flight would swap results. A
+result whose id matches no pending Run is not given to another one: either
+its Run is already recorded, and this is a second delivery, or it is logged.
 
 Hook contract:
-- Stdin: agent runtime payload with `tool_name`, `tool_input`,
-  `tool_response`, `session_id`
-- Stdout: JSON with `continue: true`
+- Stdin: agent runtime payload
+- Stdout: JSON with `continue: true` (plus the gate's summary, when it has one)
 - Exit: 0 always
 """
 from __future__ import annotations
@@ -26,431 +31,249 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent))
 
-import json  # noqa: E402
-
 from metaensemble.hooks._common import (  # noqa: E402
-    db_path_for_state,
+    activate,
+    deactivate,
     emit,
-    jsonl_path_for_state,
     log_error,
-    migration_sql,
-    project_root_from_payload,
     read_input,
-    state_dir,
-    state_dir_for_payload,
 )
-from metaensemble.lib.config import load_quality_config  # noqa: E402
-from metaensemble.lib.cost_gate import GateState  # noqa: E402
-from metaensemble.lib.file_events import (  # noqa: E402
-    ActiveDispatch,
-    clear_active_dispatch_for_run,
-    clear_file_events,
-    read_active_dispatch,
-    read_file_events,
-    write_active_dispatch_by_agent,
+from metaensemble.lib.decisions import quality_surface  # noqa: E402
+from metaensemble.lib.ledger import RUNTIME_COMPLETED, RUNTIME_FAILED  # noqa: E402
+from metaensemble.lib.lifecycle import (  # noqa: E402
+    END_TOOL_FAILURE,
+    END_TOOL_RESULT,
+    SOURCE_ERROR,
+    SOURCE_RESULT,
+    Evidence,
+    bind_agent,
+    candidate_state_dirs,
+    find_by_tool_use,
+    mark_background,
+    project_root_of,
+    record_report,
+    session_pendings,
+    write_run,
 )
-from metaensemble.lib.ledger import Executor, Ledger, Run  # noqa: E402
-from metaensemble.lib.manifest import load_manifest  # noqa: E402
-from metaensemble.lib.native_state import load_native_rate_limits  # noqa: E402
-from metaensemble.lib.quality_gate import build_decision  # noqa: E402
-from metaensemble.lib.quality_runners import run_all_axes  # noqa: E402
-from metaensemble.lib.recording import (  # noqa: E402
-    build_deliverable_ref,
-    classify_failure_reason,
-    classify_outcome,
-    coerce_to_text,
-    estimate_tokens,
-    extract_deliverable_path,
-)
-from metaensemble.lib.runtime_payload import normalize_model_identity  # noqa: E402
-from metaensemble.lib.sidecar import (  # noqa: E402
-    PendingRun,
-    delete_pending,
-    latest_pending_for_session,
-    pending_by_tool_use_id,
-)
-from metaensemble.lib.transcript import (  # noqa: E402
-    dominant_model,
-    transcript_path_for_session,
-    walk_transcript,
-)
+from metaensemble.lib.quality_gate import QUALITY_OPTIONS  # noqa: E402
+from metaensemble.lib.recording import coerce_to_text  # noqa: E402
+from metaensemble.lib.transcript import prompt_fingerprint, transcript_path_for_session  # noqa: E402
+
+DISPATCH_TOOLS = ("Task", "Agent")
+HANDBACK_TOOL = "SubagentHandback"
 
 
-def _quality_files_from_manifest(manifest_path: str | None) -> list[Path]:
-    """Return every file declared in the Manifest's `expected_deliverables`.
-    Relevance is decided per axis downstream: the Python runners filter to
-    .py internally, and configured axis commands fire on non-Python
-    deliverables. Empty list means the quality gate skips."""
-    if not manifest_path:
-        return []
-    try:
-        manifest = load_manifest(manifest_path)
-    except Exception:
-        # Manifest invalid or missing — quality gate cannot evaluate.
-        return []
-    files: list[Path] = []
-    for entry in manifest.get("expected_deliverables", []):
-        path = entry.get("path")
-        if path:
-            files.append(Path(path))
-    return files
+def _find_pending(dirs, payload: dict, session_id: str):
+    """The pending Run this result belongs to, or None when it cannot be told.
 
+    A result that carries a `tool_use_id` belongs to the pending Run with that
+    id and to no other. If none has it, the answer is None: the result is a
+    second delivery of one already recorded, or it is not ours. It is never
+    handed to another dispatch that happens to be waiting.
 
-def _run_quality_gate(
-    manifest_path: str | None, project_root: Path
-) -> tuple[str | None, str | None, str | None]:
-    """Run the quality gate on a Run's expected deliverables.
-
-    Returns `(quality_state, quality_findings_json, summary)` where each
-    is None when the gate does not run (no manifest, no evaluable
-    deliverables, config load failure, etc.). The summary is the
-    one-paragraph English block the hook surfaces to the Coordinator on
-    NOTIFY or BLOCK.
+    Only a runtime that sends no id at all is matched another way, and only
+    when the match is the only one possible: the single waiting dispatch with
+    the same prompt and Role, or, when the result carries no prompt to compare,
+    the single dispatch waiting. A result that names an agent whose Run is
+    already recorded is a second delivery and is matched to nothing. A result
+    with neither id cannot be recognized as a second delivery, which is why
+    this path is kept this narrow.
     """
-    files = _quality_files_from_manifest(manifest_path)
-    if not files:
-        return None, None, None
-    try:
-        config = load_quality_config()
-        if all(f.suffix != ".py" for f in files) and not config.axis_commands:
-            # Nothing the gate can evaluate: no Python deliverables for
-            # the built-in runners and no configured axis commands.
-            return None, None, None
-        axes = run_all_axes(files, config, project_root)
-        decision = build_decision(axes)
-    except Exception as exc:
-        log_error("quality-gate-failed", str(exc), {"manifest_path": manifest_path})
-        return None, None, None
-
-    findings_payload = {
-        "axes": [
-            {
-                "name": a.name,
-                "state": a.state.value,
-                "findings": list(a.findings),
-                "raw": a.raw,
-            }
-            for a in decision.axes
-        ],
-        "options": list(decision.options),
-    }
-    summary = decision.summary if decision.state != GateState.AUTO else None
-    return decision.state.value, json.dumps(findings_payload), summary
+    tool_use_id = payload.get("tool_use_id")
+    if tool_use_id:
+        return find_by_tool_use(dirs, tool_use_id)
+    if _already_recorded(dirs, payload):
+        return None
+    waiting = [
+        (state_dir, pending)
+        for state_dir, pending in session_pendings(dirs, session_id)
+        if not (pending.extra or {}).get("background")
+    ]
+    tool_input = payload.get("tool_input") if isinstance(payload.get("tool_input"), dict) else {}
+    fingerprint = prompt_fingerprint(tool_input.get("prompt"))
+    role = tool_input.get("subagent_type")
+    if fingerprint:
+        same = [
+            (state_dir, pending) for state_dir, pending in waiting
+            if (pending.extra or {}).get("tool_prompt_sha256") == fingerprint
+            and (not role or pending.role_id == role)
+        ]
+        return same[0] if len(same) == 1 else None
+    return waiting[0] if len(waiting) == 1 else None
 
 
-def finalize_pending(
-    pending: PendingRun,
-    *,
-    run_state_dir: Path,
-    project_root: Path,
-    response_text: str,
-    outcome: str,
-    failure_reason: str | None,
-    deliverable_path: str | None,
-    transcript_path: str | None,
-    session_id: str,
-) -> str | None:
-    """Complete a pending Run and write it to the Ledger.
+def _already_recorded(dirs, payload: dict) -> bool:
+    """True when the Run this result belongs to is already in the Ledger.
 
-    Shared by PostToolUse (synchronous runtimes) and SubagentStop (background
-    runtimes) so both produce identical Run records. Idempotent at the call
-    site: callers invoke it only when a pending sidecar was found, and it
-    deletes the sidecar at the end, so a second finalize finds no pending.
-    Active-dispatch markers are cleared by run_id across both session and
-    agentId indexes, so a completed run cannot keep writes authorized.
-    Returns the quality-gate summary to surface, or None.
+    Recognized by the dispatch call's own id, which every recorded Run keeps,
+    and so whatever shape the result has: a completed result, a failure, or an
+    older runtime's result that names no agent. The agent id is a second way.
     """
-    ledger = Ledger(
-        db_path=db_path_for_state(run_state_dir),
-        jsonl_path=jsonl_path_for_state(run_state_dir),
-    )
-    ledger.initialize(migration_sql())
+    tool_use_id = payload.get("tool_use_id")
+    response = payload.get("tool_response")
+    if response is None:
+        response = payload.get("tool_output")
+    agent_id = response.get("agentId") if isinstance(response, dict) else None
+    if not tool_use_id and not agent_id:
+        return False
+    from metaensemble.lib.ledger import Ledger, canonical_migration_sql
 
-    tokens_out = estimate_tokens(response_text)
-    ended_ts = datetime.now(timezone.utc).isoformat()
-
-    quality_state, quality_findings_json, quality_summary = (None, None, None)
-    if outcome == "ok":
-        quality_state, quality_findings_json, quality_summary = _run_quality_gate(
-            pending.manifest_path, project_root
-        )
-
-    harvest = None
-    resolved_transcript_path = (
-        Path(transcript_path)
-        if transcript_path
-        else transcript_path_for_session(session_id, cwd=Path.cwd())
-    )
-    if resolved_transcript_path:
+    for state_dir in dirs:
+        db = Path(state_dir) / "department.db"
+        if not db.is_file():
+            continue
         try:
-            harvest = walk_transcript(
-                resolved_transcript_path,
-                after_ts=pending.started_ts,
-                before_ts=ended_ts,
-                dispatch_task_id=pending.task_id,
-                dispatch_role_id=pending.role_id,
-                dispatch_prompt_sha256=(pending.extra or {}).get("tool_prompt_sha256"),
-                dispatch_started_ts=pending.started_ts,
-            )
-        except Exception as exc:
-            log_error(
-                "post-task-transcript-walk-failed",
-                str(exc),
-                {"run_id": pending.run_id, "transcript_path": str(resolved_transcript_path)},
-            )
-            harvest = None
+            ledger = Ledger(db_path=db)
+            try:
+                ledger.initialize(canonical_migration_sql())
+                if tool_use_id and ledger.run_exists_for_tool_use(str(tool_use_id)):
+                    return True
+                if agent_id and ledger.run_exists_for_agent(str(agent_id)):
+                    return True
+            finally:
+                ledger.close()
+        except Exception:  # nosec B112 - an unreadable Ledger is not proof of anything
+            continue
+    return False
 
-    event_records = read_file_events(
-        run_state_dir,
-        run_id=pending.run_id,
-        session_id=pending.session_id,
-        started_ts=pending.started_ts,
-        ended_ts=ended_ts,
-    )
 
-    touched: set[str] = set()
-    tool_counts: dict[str, int] = {}
-    tool_input_tokens: dict[str, int] = {}
-    files_touched_json: str | None = None
-    tool_use_json: str | None = None
-    cache_read = 0
-    cache_create = 0
-    runtime_model = None
-    model_source = "tier_fallback"
-    if harvest is not None:
-        if harvest.files_touched:
-            touched.update(harvest.files_touched)
-        if harvest.tool_use:
-            for t in harvest.tool_use:
-                tool_counts[t.name] = tool_counts.get(t.name, 0) + t.count
-                tool_input_tokens[t.name] = (
-                    tool_input_tokens.get(t.name, 0) + t.total_input_tokens
-                )
-        cache_read = harvest.cache_read_tokens
-        cache_create = harvest.cache_create_tokens
-        runtime_model = normalize_model_identity(dominant_model(harvest))
-        if runtime_model:
-            model_source = "transcript"
-
-    if runtime_model is None:
-        native = load_native_rate_limits()
-        if (
-            native is not None
-            and native.is_fresh
-            and native.model
-            and native.session_id
-            and native.session_id in {pending.session_id, session_id}
-        ):
-            runtime_model = normalize_model_identity(native.model)
-            model_source = "statusline"
-
-    # Avoid double-counting tools already captured from the transcript harvest;
-    # file events still always contribute to files_touched.
-    harvest_has_tools = harvest is not None and bool(harvest.tool_use)
-    for event in event_records:
-        touched.add(event.rel_path or event.path)
-        if not harvest_has_tools:
-            tool_counts[event.tool_name] = tool_counts.get(event.tool_name, 0) + 1
-
-    # Defense-in-depth: only real artifacts are provenance. Drop any path that
-    # does not exist at finalization (a denied/attempted write the transcript
-    # may still list, or a path parsed from prose), and never record a missing
-    # file as a deliverable. The gap is logged as a diagnostic, not a deliverable.
-    def _output_exists(pth: str) -> bool:
-        candidate = Path(pth)
-        return (
-            candidate.exists() if candidate.is_absolute()
-            else (project_root / pth).exists()
-        )
-    missing_outputs = sorted(p for p in touched if not _output_exists(p))
-    touched = {p for p in touched if _output_exists(p)}
-    if deliverable_path and not _output_exists(deliverable_path):
-        deliverable_path = None
-    if missing_outputs:
-        log_error(
-            "finalize-missing-outputs",
-            "attempted outputs not found on disk; excluded from provenance",
-            {"run_id": pending.run_id, "missing": missing_outputs[:10]},
-        )
-
-    if touched:
-        files_touched_json = json.dumps(sorted(touched))
-    if tool_counts:
-        tool_use_json = json.dumps([
-            {"name": name, "count": count, "input_tokens": tool_input_tokens.get(name, 0)}
-            for name, count in sorted(tool_counts.items())
-        ])
-
-    recorded_model = (
-        normalize_model_identity(runtime_model)
-        or normalize_model_identity(pending.model_tier)
-        or "unknown"
-    )
-    role = ledger.get_role(pending.role_id)
-    role_version = role.version if role else None
-
-    deliverable_ref = build_deliverable_ref(
-        response_text,
-        deliverable_path=deliverable_path,
-        files_touched=tuple(sorted(touched)),
-    )
-    deliverable_ref_json = json.dumps(deliverable_ref) if deliverable_ref else None
-    review_findings_json = quality_findings_json or None
-
-    run_record = Run(
-        run_id=pending.run_id,
-        executor_id=pending.executor_id,
-        task_id=pending.task_id,
-        model=recorded_model,
-        tokens_in=pending.estimated_tokens_in,
-        tokens_out=tokens_out,
-        window_id=pending.window_id,
-        started_ts=pending.started_ts,
-        ended_ts=ended_ts,
-        outcome=outcome,
-        brief_in_path=pending.brief_in_path,
-        brief_out_path=None,
-        deliverable_path=deliverable_path,
-        failure_reason=failure_reason,
-        quality_state=quality_state,
-        quality_findings_json=quality_findings_json,
-        role_version=role_version,
-        requested_model_tier=pending.model_tier,
-        model_source=model_source,
-        deliverable_ref_json=deliverable_ref_json,
-        files_touched_json=files_touched_json,
-        tool_use_json=tool_use_json,
-        review_findings_json=review_findings_json,
-        cache_read_tokens=cache_read,
-        cache_create_tokens=cache_create,
-    )
-    ledger.append_run(run_record)
-
-    existing = ledger.get_executor(pending.executor_id)
-    if existing:
-        ledger.upsert_executor(
-            Executor(
-                executor_id=existing.executor_id,
-                alias=existing.alias,
-                role_id=existing.role_id,
-                parent_executor_id=existing.parent_executor_id,
-                created_ts=existing.created_ts,
-                last_seen_ts=ended_ts,
-                status=existing.status,
-            )
-        )
-    if outcome in {"ok", "partial"}:
-        ledger.update_task_status(pending.task_id, "done")
-
-    ledger.close()
-    delete_pending(run_state_dir, pending.run_id)
-    # Clear EVERY marker pointing at this run (session- and agentId-keyed), so a
-    # completed Run can never keep a coordinator/direct write authorized.
-    clear_active_dispatch_for_run(pending.run_id, session_id=pending.session_id)
-    clear_file_events(run_state_dir, run_id=pending.run_id, events=event_records)
-    return quality_summary
+def _handback(payload: dict) -> int:
+    """Store a report a subagent delivered through the hand-back tool."""
+    ctx = activate(payload)
+    session_id = payload.get("session_id") or ""
+    dirs = candidate_state_dirs(ctx.state_dir if ctx else None, session_id)
+    tool_input = payload.get("tool_input") if isinstance(payload.get("tool_input"), dict) else {}
+    try:
+        record_report(dirs, payload.get("agent_id"), tool_input.get("message"), session_id=session_id)
+    except Exception as exc:
+        log_error("handback-record-failed", str(exc), {"agent_id": payload.get("agent_id")})
+    emit({"continue": True})
+    return 0
 
 
 def run() -> int:
+    try:
+        return _run()
+    finally:
+        deactivate()
+
+
+def _run() -> int:
     payload = read_input()
-    if payload.get("tool_name") not in ("Task", "Agent"):
+    tool_name = payload.get("tool_name")
+    if tool_name == HANDBACK_TOOL:
+        return _handback(payload)
+    if tool_name not in DISPATCH_TOOLS:
         emit({"continue": True})
         return 0
-    tool_response = payload.get("tool_response") or payload.get("tool_output")
 
-    # --- Background Agent path --------------------------------------------
-    # The Agent tool returns a launch stub carrying the runtime agentId before
-    # the subagent has done anything. Reconcile it to the pre_task stamp by
-    # tool_use_id, record an agentId-keyed active dispatch (so the subagent's
-    # writes are authorized and SubagentStop can finalize by agent_id), and
-    # DEFER finalization. agentId is absent on synchronous runtimes.
-    agent_id = tool_response.get("agentId") if isinstance(tool_response, dict) else None
-    if payload.get("tool_name") == "Agent" and agent_id:
-        tool_use_id = payload.get("tool_use_id")
-        bg_session = payload.get("session_id") or ""
-        bg_state_dir = state_dir_for_payload(payload)
-        bg_root = project_root_from_payload(payload) or Path.cwd().resolve(strict=False)
-        # Cross-project dispatches: the launch payload may lack the original
-        # [project:] context, so consult the session marker pre_task wrote
-        # (carries the dispatch's true project_root/state_dir) first.
-        bg_active = read_active_dispatch(bg_session) if bg_session else None
-        if bg_active is not None and bg_state_dir == state_dir():
-            bg_state_dir = Path(bg_active.state_dir)
-            bg_root = Path(bg_active.project_root)
-        pending = pending_by_tool_use_id(bg_state_dir, tool_use_id) if tool_use_id else None
-        if pending is not None:
-            try:
-                write_active_dispatch_by_agent(
-                    ActiveDispatch(
-                        session_id=payload.get("session_id") or "",
-                        run_id=pending.run_id,
-                        project_root=str(bg_root.resolve(strict=False)),
-                        state_dir=str(bg_state_dir.resolve(strict=False)),
-                        started_ts=pending.started_ts,
-                        agent_id=agent_id,
-                        tool_use_id=tool_use_id,
-                    )
-                )
-            except Exception as exc:
-                log_error(
-                    "post-task-agent-index-failed",
-                    str(exc),
-                    {"run_id": pending.run_id, "agent_id": agent_id},
-                )
-        else:
+    ctx = activate(payload)
+    session_id = payload.get("session_id") or "unknown-session"
+    dirs = candidate_state_dirs(ctx.state_dir if ctx else None, session_id)
+    if not dirs:
+        # Not an adopted project and no dispatch of ours in flight.
+        emit({"continue": True})
+        return 0
+
+    found = _find_pending(dirs, payload, session_id)
+    if found is None:
+        # A result that is delivered a second time finds its Run already
+        # written. That is not an error and is not logged as one.
+        if not _already_recorded(dirs, payload):
             log_error(
-                "post-task-no-pending-for-tooluse",
-                "background launch with no matching pending sidecar",
-                {"tool_use_id": tool_use_id, "agent_id": agent_id},
+                "post-task-no-pending",
+                "no pending Run could be matched to this result; nothing was guessed",
+                {"session_id": session_id, "tool_use_id": payload.get("tool_use_id")},
             )
         emit({"continue": True})
         return 0
+    state_dir, pending = found
 
-    # --- Synchronous path -------------------------------------------------
-    session_id = payload.get("session_id") or "unknown-session"
-    transcript_path = payload.get("transcript_path")
-    run_state_dir = state_dir_for_payload(payload)
-    project_root = project_root_from_payload(payload) or Path.cwd().resolve(strict=False)
-    active = read_active_dispatch(session_id)
-    if active is not None and run_state_dir == state_dir():
-        run_state_dir = Path(active.state_dir)
-        project_root = Path(active.project_root)
+    response = payload.get("tool_response")
+    if response is None:
+        response = payload.get("tool_output")
+    result = response if isinstance(response, dict) else None
+    agent_id = result.get("agentId") if result else None
+    failed_event = payload.get("hook_event_name") == "PostToolUseFailure"
 
-    pending = latest_pending_for_session(run_state_dir, session_id)
-    if pending is None:
-        log_error(
-            "post-task-no-pending",
-            "no pending-Run sidecar matched this session",
-            {"session_id": session_id},
-        )
+    # A background launch: the subagent has only just started.
+    if not failed_event and result and (result.get("status") == "async_launched" or result.get("isAsync") is True):
+        if agent_id:
+            try:
+                bind_agent(state_dir, pending, str(agent_id))
+            except Exception as exc:
+                log_error("post-task-bind-failed", str(exc), {"run_id": pending.run_id, "agent_id": agent_id})
+        else:
+            # The Run is in the background and nothing says as which agent. It
+            # is not a dispatch the session waits on, so the turn ending must
+            # not be read as its end.
+            try:
+                mark_background(state_dir, pending)
+            except Exception as exc:
+                log_error("post-task-bind-failed", str(exc), {"run_id": pending.run_id})
+            log_error("post-task-launch-without-agent-id", "background launch carried no agentId",
+                      {"run_id": pending.run_id})
         emit({"continue": True})
         return 0
 
-    try:
-        response_text = coerce_to_text(tool_response)
-        outcome = classify_outcome(tool_response)
-        failure_reason = (
-            classify_failure_reason(tool_response) if outcome == "failed" else None
-        )
-        deliverable_path = extract_deliverable_path(tool_response)
-        quality_summary = finalize_pending(
-            pending,
-            run_state_dir=run_state_dir,
-            project_root=project_root,
-            response_text=response_text,
-            outcome=outcome,
-            failure_reason=failure_reason,
-            deliverable_path=deliverable_path,
-            transcript_path=transcript_path,
+    now = datetime.now(timezone.utc).isoformat()
+    # Some runtimes omit `transcript_path`; it can be derived from the session.
+    parent_transcript = payload.get("transcript_path")
+    if not parent_transcript:
+        derived = transcript_path_for_session(session_id)
+        parent_transcript = str(derived) if derived else None
+    if failed_event:
+        evidence = Evidence(
+            runtime_outcome=RUNTIME_FAILED,
+            end_evidence=END_TOOL_FAILURE,
+            ended_ts=now,
+            report_text=str(payload.get("error") or ""),
+            report_source=SOURCE_ERROR,
+            agent_id=agent_id,
+            parent_transcript=parent_transcript,
             session_id=session_id,
+            failure_reason="interrupted" if payload.get("is_interrupt") else None,
+        )
+    else:
+        runtime_failed = response is None or bool(result and result.get("is_error"))
+        evidence = Evidence(
+            runtime_outcome=RUNTIME_FAILED if runtime_failed else RUNTIME_COMPLETED,
+            end_evidence=END_TOOL_RESULT,
+            ended_ts=now,
+            report_text=coerce_to_text(response),
+            report_source=SOURCE_RESULT,
+            result=result,
+            agent_id=agent_id,
+            parent_transcript=parent_transcript,
+            session_id=session_id,
+        )
+
+    try:
+        written = write_run(
+            pending, state_dir=state_dir, project_root=project_root_of(state_dir, pending), evidence=evidence,
         )
     except Exception as exc:
         log_error("post-task-failed", str(exc), {"run_id": pending.run_id})
         emit({"continue": True})
         return 0
 
-    if quality_summary:
-        emit({"continue": True, "systemMessage": quality_summary})
+    if written is not None and written.gate_summary:
+        # A summary is there only when the gate flagged the Deliverable. The
+        # Principal is shown the finding, the four options and how a choice
+        # is recorded (`systemMessage`). The Coordinator reads the same text
+        # (`additionalContext`), so it can act on the Principal's answer.
+        surface = quality_surface(written.run_id, written.gate_summary, QUALITY_OPTIONS)
+        emit({
+            "continue": True,
+            "systemMessage": surface,
+            "hookSpecificOutput": {
+                "hookEventName": "PostToolUse",
+                "additionalContext": (
+                    "The quality gate flagged this Run's Deliverable. "
+                    "The Principal was shown this:\n" + surface
+                ),
+            },
+        })
     else:
         emit({"continue": True})
     return 0

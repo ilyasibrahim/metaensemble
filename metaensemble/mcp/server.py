@@ -50,7 +50,11 @@ _SERVER_INSTRUCTIONS = (
     "tool is read-only; there is no write surface. Counts reflect one row per "
     "dispatched Run recorded in this project's Ledger; work continued inside a "
     "resumed session is not recorded. Window burn is project-scoped Ledger "
-    "tokens for a 5-hour bucket, never a share of a plan or subscription."
+    "tokens for a 5-hour bucket, never a share of a plan or subscription. "
+    "A Run's `outcome` of `ok` is what the agent reported: it was checked only "
+    "when `verified_state` is `verified`. An `outcome` of `unknown` means the "
+    "Run ended and nothing showed how. Outside an adopted project every tool "
+    "answers with an empty result, and `ledger_stats` carries a `note` saying why."
 )
 
 

@@ -28,10 +28,10 @@ MetaEnsemble's token economics depend on four explicit levers and three explicit
 |---|---|---|
 | **Per-Role model tiering** | Roles declare model tier in spec; only Roles needing Opus get Opus | ~5× saving when shifting Opus→Sonnet, ~3× Sonnet→Haiku |
 | **Manifest-driven handoffs** | Receiving Executor reads typed pointers (file paths, line ranges, schemas), does not re-derive context | Eliminates 500–2,000 tokens of context re-derivation per handoff |
-| **Wire-format Briefs** | Inter-Executor messages are terse JSON, never English prose | ~5× smaller than equivalent prose context-injection |
-| **Cross-session relaunch** | `/relaunch <alias>` loads last Brief + Deliverable summary, not full history | Avoids re-introduction cost, which scales N² across sessions |
+| **Wire-format Briefs** (optional) | When the Coordinator asks for one, an Executor's answer to another Executor is terse JSON instead of prose | A typed Brief is at most a third of the equivalent prose in Benchmark 1. The saving exists only where a Brief is used; nothing requires one |
+| **Continuity by pointer** | A standing Executor is handed a capped history that points at its saved reports; `/relaunch <alias>` loads that history and a summary, not the reports themselves | A few hundred tokens per dispatch however long the history, against re-reading or re-deriving prior work |
 
-Each lever is testable against synthetic workloads in `metaensemble/tests/test_perf_handoff.py`.
+Each lever is testable against synthetic workloads in `metaensemble/tests/test_perf_handoff.py`. These are estimates for each mechanism taken alone. What the whole protocol costs end to end is measured, and reported under Benchmark 4.
 
 ### 1.2 Where tokens could be wasted (the three risks)
 
@@ -113,8 +113,18 @@ def ensure_task(...) -> None:
 
 def get_outcome_counts() -> dict[str, int]:
     """O(N) single-pass GROUP BY outcome; rides no index by design.
-    Output bounded by the six ALLOWED_RUN_OUTCOMES literals (R5).
+    Output bounded by the seven ALLOWED_RUN_OUTCOMES literals (R5).
     Principal-invoked only (`metaensemble stats`), never hook-adjacent."""
+
+def get_ok_verification_counts() -> dict[str, int]:
+    """O(N) single-pass aggregate over `ok` Runs, grouped by verified state.
+    Output bounded by the four verified states (R5). Principal-invoked only."""
+
+def run_exists_for_agent(agent_id: str) -> bool:
+    """O(log N) using idx_runs_agent."""
+
+def run_exists_for_tool_use(tool_use_id: str) -> bool:
+    """O(log N) using idx_runs_tool_use."""
 
 def get_executor_run_counts(limit: int = 5) -> list[ExecutorRunCount]:
     """O(N + E log E) riding idx_runs_executor as a covering index plus
@@ -122,6 +132,8 @@ def get_executor_run_counts(limit: int = 5) -> list[ExecutorRunCount]:
 ```
 
 Adding a new query function is a small, reviewable change. Introducing raw SQL outside the lib is release-blocking.
+
+One deliberate exception: the maintenance commands `metaensemble migrate`, `backup` and `restore` (`metaensemble/lib/migration.py`). They read a database as a database, whatever version shaped its tables: they fingerprint every row of every table to prove that a snapshot or a migration lost nothing, which no fixed set of named queries can do. They are operator commands. No hook, skill or slash command calls them, and their output is a few lines, never the Ledger's contents.
 
 ### R2 — Index-first SQLite schema
 
@@ -139,7 +151,12 @@ CREATE INDEX idx_tasks_status        ON tasks(status);
 CREATE INDEX idx_tasks_parent        ON tasks(parent_task_id);
 ```
 
-A new query that introduces a new `WHERE` column requires a corresponding index in the migration that introduces it.
+A new query that introduces a new `WHERE` column requires a corresponding index in the migration that introduces it. An index on a column added after 001 cannot live in `001_init.sql`, which runs on an older Ledger before the column exists; `Ledger.initialize()` creates it once the columns are in place:
+
+```sql
+CREATE INDEX idx_runs_agent          ON runs(agent_id);
+CREATE INDEX idx_runs_tool_use       ON runs(tool_use_id);
+```
 
 ### R3 — Compiled-validator cache
 
@@ -155,11 +172,13 @@ Every query function takes a `limit` argument with a small default (typically 50
 
 ### R6 — One artifact per audience
 
-Briefs go to machines. Deliverables go to humans. Manifests are handoff contracts read by the receiving Executor. The same content does not flow through multiple artifact channels to the same recipient. Reviewers reject any change that routes a Manifest's content into a Brief's prose context, or that copies a Deliverable summary into a Brief.
+A Brief, when one is used, goes to a machine. Deliverables go to humans. Manifests are handoff contracts read by the receiving Executor. The same content does not flow through multiple artifact channels to the same recipient. Reviewers reject any change that routes a Manifest's content into a Brief's prose context, or that copies a Deliverable summary into a Brief.
 
 ### R7 — Hooks are fast and idempotent
 
-Hook scripts in `metaensemble/hooks/` complete in <100ms p95 with no model calls and no network I/O. Each hook is idempotent: running it twice on the same input produces the same state. Hooks log failures to `.metaensemble/hooks/log.jsonl` but never block the calling operation. A failed PostToolUse log produces a degraded run, never a stalled one.
+Hook scripts in `metaensemble/hooks/` complete in <100ms p95 with no model calls and no network I/O. Each hook is idempotent: running it twice on the same input produces the same state, and a Run is written once whatever order its events are handled in. Hooks log failures to `.metaensemble/hooks/log.jsonl` but never block the calling operation. A failed write produces a Run recorded as `recording_failed`, never a stalled dispatch.
+
+The deliverable check is the stated exception to the latency figure. It runs the project's own test suite and analysers, which take as long as they take, so it runs once per finished Run at the moment the output is known (when a background agent stops, in that agent's own time, or when a waited-on dispatch returns) and never at SessionEnd, where the runtime allows very little time. Outside an adopted project every hook returns before opening any file under the project.
 
 ---
 
@@ -181,7 +200,7 @@ Validates the token-economics claim.
 Validates hook latency.
 
 - Generates 10,000 synthetic Run rows in the Ledger.
-- Runs each hook (`session-start`, `pre-task`, `post-task`, `deliverable-sync`, `session-summary`) 100 times against the populated Ledger.
+- Runs each hook (`session-start`, `pre-task`, `post-task`, `deliverable-sync`, `session-summary`, `subagent-start`, `subagent-stop`, `session-end`, `file-event`) 100 times against the populated Ledger.
 - Asserts: p95 latency for each hook is <100ms.
 
 ### Benchmark 3 — `metaensemble/tests/test_perf_ledger.py`
@@ -223,22 +242,22 @@ Performance commitments matter only if regressions are visible to the Principal.
 
 **`/limits`** — Rolling 5-hour token burn, per-Executor breakdown, top-burning Tasks. Specified in ARCHITECTURE §9.
 
-**`/perf`** — Rolling p95 hook latency, query latency, and Brief/Deliverable size distributions over the last 24 hours. Surfaces drift before it becomes a problem.
+**`/perf`** — Run latency (p50, p95, mean), the outcome mix with verified and reported successes told apart, cache-token totals, and hook error counts over the last 24 hours. A Run whose end was not observed is left out of the latency figures, because its recorded end is the moment it was closed and not the moment it finished. Surfaces drift before it becomes a problem.
 
 If `/perf` shows hook latency p95 above the budget for an extended period, the Principal sees the warning before the next workflow is dispatched. The system reports its own degradation rather than waiting for the Principal to notice through symptoms.
 
 ### 5.1 Ledger growth over a project's life
 
-The Ledger grows linearly with Run count, and the constant is small. Measured on schema 001–003 with fully populated rows (provenance, tool-use counts, quality findings, cache-token fields — the worst realistic case):
+The Ledger grows linearly with Run count, and the constant is small. Measured on the current schema (001–004) with every column populated, in the two cases that bracket real use:
 
-| Runs | SQLite | JSONL mirror | Total |
-|---|---|---|---|
-| 500 | 352 KiB | 474 KiB | 0.81 MiB |
-| 1,000 | 616 KiB | 948 KiB | 1.53 MiB |
+| Runs | SQLite, no check findings | SQLite, findings on all five axes |
+|---|---|---|
+| 500 | 724 KiB | 2,224 KiB |
+| 1,000 | 1,360 KiB | 4,364 KiB |
 
-That is roughly **1.6 KiB per Run**, with the JSONL mirror accounting for ~60% of it (the mirror trades bytes for replayability; see ARCHITECTURE on the two-layer Ledger). Projected forward: a project that dispatches 50 Runs a day for a working year lands near 20 MiB — well inside what a single SQLite writer sustains. The number to watch is not disk but writer concurrency, covered in §6: if parallel Executors ever contend on writes, the data layer is rethought before the file size matters.
+That is roughly **1.4 KiB per Run** when the deliverable check had nothing to report, and **4.4 KiB per Run** when it stored findings for all five axes; the findings are what a row mostly consists of. Versions before 0.4.0 also wrote a JSON-lines copy of every Run, which is no longer written. Projected forward: a project that dispatches 50 Runs a day for a working year lands between 17 and 54 MiB — well inside what a single SQLite writer sustains. The number to watch is not disk but writer concurrency, covered in §6: if parallel Executors ever contend on writes, the data layer is rethought before the file size matters.
 
-Briefs and Deliverables are files on disk outside the Ledger and dominate total footprint on prose-heavy projects; the Ledger stores paths to them, not their content.
+Reports and Deliverables are files on disk outside the Ledger and dominate total footprint on prose-heavy projects; the Ledger stores paths to them, not their content. Every Run that delivers a report leaves one file under the report root. Snapshots taken by `metaensemble backup` and `metaensemble migrate` are full copies of the database and are kept until you delete them.
 
 ---
 

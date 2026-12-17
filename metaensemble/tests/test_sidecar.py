@@ -6,9 +6,11 @@ from pathlib import Path
 from metaensemble.lib.sidecar import (
     PendingRun,
     delete_pending,
-    latest_pending_for_session,
+    pending_by_agent_id,
+    pendings_for_session,
     pending_dir,
     read_pending,
+    update_pending,
     write_pending,
 )
 
@@ -44,20 +46,35 @@ def test_read_pending_returns_none_when_absent(tmp_path: Path):
     assert read_pending(tmp_path / "state", "nonexistent") is None
 
 
-def test_latest_pending_for_session_picks_newest(tmp_path: Path):
+def test_pendings_for_session_are_scoped_and_ordered(tmp_path: Path):
     state = tmp_path / "state"
-    write_pending(state, _sample(run_id="run-001", session_id="sess-A"))
-    write_pending(state, _sample(run_id="run-002", session_id="sess-A"))
-    write_pending(state, _sample(run_id="run-003", session_id="sess-B"))
-    latest = latest_pending_for_session(state, "sess-A")
-    assert latest is not None
-    assert latest.run_id == "run-002"
+    write_pending(state, _sample(run_id="run-b", started_ts="2026-05-14T10:05:00"))
+    write_pending(state, _sample(run_id="run-a", started_ts="2026-05-14T10:00:00"))
+    write_pending(state, _sample(run_id="run-other", session_id="sess-B"))
+    assert [p.run_id for p in pendings_for_session(state, "sess-A")] == ["run-a", "run-b"]
+    assert pendings_for_session(state, "sess-none") == []
 
 
-def test_latest_pending_for_session_ignores_other_sessions(tmp_path: Path):
+def test_update_pending_merges_and_removes_keys(tmp_path: Path):
     state = tmp_path / "state"
-    write_pending(state, _sample(run_id="run-001", session_id="sess-A"))
-    assert latest_pending_for_session(state, "sess-other") is None
+    write_pending(state, _sample(extra={"tool_use_id": "T1"}))
+    updated = update_pending(state, "run-001", agent_id="AG1", background=True)
+    assert updated is not None and updated.extra == {"tool_use_id": "T1", "agent_id": "AG1", "background": True}
+    assert read_pending(state, "run-001").extra["agent_id"] == "AG1"
+    cleared = update_pending(state, "run-001", background=None)
+    assert "background" not in cleared.extra
+    # A Run that was already written has no sidecar left to update.
+    assert update_pending(state, "run-gone", agent_id="AG9") is None
+    assert not list(pending_dir(state).glob("*.tmp"))
+
+
+def test_pending_by_agent_id_finds_the_bound_run(tmp_path: Path):
+    state = tmp_path / "state"
+    write_pending(state, _sample(run_id="run-1", extra={"agent_id": "AG1"}))
+    write_pending(state, _sample(run_id="run-2", extra={"agent_id": "AG2"}))
+    assert pending_by_agent_id(state, "AG2").run_id == "run-2"
+    assert pending_by_agent_id(state, "AG3") is None
+    assert pending_by_agent_id(state, "") is None
 
 
 def test_delete_pending_removes_file(tmp_path: Path):

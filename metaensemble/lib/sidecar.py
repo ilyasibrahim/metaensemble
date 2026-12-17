@@ -5,9 +5,9 @@ runtime spawns the Task. PostToolUse reads the sidecar back, fills in
 end-of-Run fields (ended_ts, tokens_out, outcome, deliverable_path), and
 writes the completed Run to the Ledger.
 
-Sidecars live under `<state>/pending/<run_id>.json`. We key by `run_id`
-because Claude Code's hook payload includes `session_id` reliably, and
-pre_task / post_task share that session id for correlation.
+Sidecars live under `<state>/pending/<run_id>.json`. Later lifecycle events
+add what they observed to the record's `extra` (the runtime's agent id, a stop
+attempt, a handed-back report, a gate result) until the Run is written.
 
 The sidecar approach avoids extending the Ledger schema (which forbids
 'pending' as an outcome) while still giving us the start-time and
@@ -57,11 +57,64 @@ def _sidecar_path(state_dir: Path, run_id: str) -> Path:
 
 
 def write_pending(state_dir: Path, pending: PendingRun) -> Path:
-    """Write a PendingRun JSON sidecar. Returns the file path written."""
+    """Write a PendingRun JSON sidecar atomically. Returns the file path written."""
     target = _sidecar_path(state_dir, pending.run_id)
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(json.dumps(asdict(pending), indent=2))
+    tmp = target.with_name(target.name + ".tmp")
+    tmp.write_text(json.dumps(asdict(pending), indent=2))
+    tmp.replace(target)
     return target
+
+
+def update_pending(state_dir: Path, run_id: str, **extra_updates: Any) -> PendingRun | None:
+    """Merge keys into a pending Run's `extra` and rewrite it atomically.
+
+    Later lifecycle events add what they observed to the pending record: the
+    runtime's agent id, a stop attempt, a handed-back report, a gate result.
+    A key set to None is removed. Returns the updated record, or None when the
+    sidecar is gone, which means the Run was already written to the Ledger.
+    """
+    pending = read_pending(state_dir, run_id)
+    if pending is None:
+        return None
+    extra = dict(pending.extra or {})
+    for key, value in extra_updates.items():
+        if value is None:
+            extra.pop(key, None)
+        else:
+            extra[key] = value
+    updated = PendingRun(**{**asdict(pending), "extra": extra})
+    write_pending(state_dir, updated)
+    return updated
+
+
+def iter_pending(state_dir: Path) -> list[PendingRun]:
+    """Every readable pending Run under one project state directory."""
+    p = pending_dir(state_dir)
+    if not p.exists():
+        return []
+    out: list[PendingRun] = []
+    for entry in sorted(p.glob(f"*{SIDECAR_SUFFIX}")):
+        pending = read_pending(state_dir, entry.stem)
+        if pending is not None:
+            out.append(pending)
+    return out
+
+
+def pendings_for_session(state_dir: Path, session_id: str) -> list[PendingRun]:
+    """Pending Runs launched by one session, oldest first."""
+    found = [p for p in iter_pending(state_dir) if p.session_id == session_id]
+    return sorted(found, key=lambda p: (p.started_ts, p.run_id))
+
+
+def pending_by_agent_id(state_dir: Path, agent_id: str) -> PendingRun | None:
+    """The pending Run bound to a runtime agent id, if any."""
+    if not agent_id:
+        return None
+    for pending in iter_pending(state_dir):
+        if (pending.extra or {}).get("agent_id") == agent_id:
+            return pending
+    return None
 
 
 def read_pending(state_dir: Path, run_id: str) -> PendingRun | None:
@@ -76,41 +129,12 @@ def read_pending(state_dir: Path, run_id: str) -> PendingRun | None:
     return _coerce_pending(data)
 
 
-def latest_pending_for_session(state_dir: Path, session_id: str) -> PendingRun | None:
-    """Return the most-recently-written PendingRun for a given session.
-
-    PostToolUse uses this when it does not know the run_id directly:
-    the most recent pending sidecar belonging to this session is the
-    Run whose PostToolUse we are handling.
-    """
-    p = pending_dir(state_dir)
-    if not p.exists():
-        return None
-    candidates: list[tuple[float, PendingRun]] = []
-    for entry in p.glob(f"*{SIDECAR_SUFFIX}"):
-        try:
-            data = json.loads(entry.read_text())
-        except (OSError, json.JSONDecodeError):
-            continue
-        if data.get("session_id") != session_id:
-            continue
-        pending = _coerce_pending(data)
-        if pending is None:
-            continue
-        candidates.append((entry.stat().st_mtime, pending))
-    if not candidates:
-        return None
-    candidates.sort(key=lambda kv: kv[0], reverse=True)
-    return candidates[0][1]
-
-
 def pending_by_tool_use_id(state_dir: Path, tool_use_id: str) -> PendingRun | None:
     """Return the PendingRun whose stamp carries this tool_use_id.
 
-    post_task(Agent) uses this to reconcile a background launch (which carries
-    the runtime agentId) back to the pre_task stamp, since agentId is unknown at
-    PreToolUse time. Keyed by tool_use_id rather than session, so concurrent /
-    fan-out dispatches in one session never cross-correlate.
+    This is how a dispatch's result finds its Run. Keyed by tool_use_id, never
+    by "the newest pending Run of the session", so two dispatches in flight in
+    one session cannot swap results.
     """
     if not tool_use_id:
         return None

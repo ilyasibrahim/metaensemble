@@ -17,10 +17,11 @@ from pathlib import Path
 
 CORE_DIR = Path(__file__).resolve().parent
 EXPERIMENTAL_NOTICE = (
-    "MetaEnsemble v0.3.0 is feedback-first software. Its first full-tier "
-    "calibration measured quality parity with strong single-agent baselines "
-    "at a 1.55x token premium on single-context tasks; no quality-per-token "
-    "superiority is claimed for that class. See docs/SYSTEM-CARD.md."
+    "MetaEnsemble v0.4.0 is feedback-first software. Its first full-tier "
+    "calibration, run on v0.3.0, measured quality parity with strong "
+    "single-agent baselines at a 1.55x token premium on single-context tasks; "
+    "no quality-per-token superiority is claimed for that class. "
+    "See docs/SYSTEM-CARD.md."
 )
 LAYOUT_CHOICES = ("namespaced", "top-level")
 
@@ -31,24 +32,32 @@ def _normalize_layout(value: str) -> str:
 
 def cmd_init(args: argparse.Namespace) -> int:
     """Initialize `.metaensemble/` in the current working directory."""
+    from metaensemble.lib.project import refuses_adoption, write_adoption
+
+    refusal = refuses_adoption(Path.cwd())
+    if refusal:
+        print(f"init: {refusal}.", file=sys.stderr)
+        return 1
     target = Path.cwd() / ".metaensemble"
     if target.exists() and not args.force:
         print(f"{target} already exists; pass --force to reinitialize.", file=sys.stderr)
         return 1
 
     # Delegate to the shared idempotent initializer that `apply_install` also
-    # uses. It creates every subdirectory we need, the Ledger DB, the
-    # JSONL mirror, the starter budgets.yaml, and the project-local
-    # `.gitignore` that keeps transient state out of the user's git
-    # history.
+    # uses. It creates every subdirectory we need, the Ledger DB, the starter
+    # budgets.yaml, and the `.gitignore` entry that keeps the project's
+    # `.metaensemble/` out of git.
     from metaensemble.lib.installer import _ensure_project_state
+    if not _snapshot_before_upgrade("init", Path.cwd()):
+        return 1
     _ensure_project_state(Path.cwd())
+    write_adoption(Path.cwd())
 
     state = target / "state"
     budgets_target = target / "budgets.yaml"
     print(f"Initialized MetaEnsemble project state at {target}/")
+    print(f"  - Adoption record:  {target / 'adoption.json'}")
     print(f"  - Ledger database:  {state / 'department.db'}")
-    print(f"  - Append-only mirror: {state / 'runs.jsonl'}")
     print(f"  - Budget config:    {budgets_target}")
     print(f"  - Git ignore:       {target / '.gitignore'} (transient state excluded; declarations committable)")
     print(f"\n{EXPERIMENTAL_NOTICE}")
@@ -171,12 +180,7 @@ def cmd_setup(args: argparse.Namespace, input_fn=input) -> int:
     for i, p in enumerate(projects, start=1):
         available = p.path.exists()
         mark = "[installable]" if available else "[unavailable]"
-        if p.has_metaensemble_dir:
-            status = "installed"
-        elif available:
-            status = "not installed"
-        else:
-            status = "directory missing"
+        status = p.status if available else "directory missing"
         run_summary = (
             f"{p.run_count} run(s)"
             + (f", last {p.last_run_ts}" if p.last_run_ts else "")
@@ -335,66 +339,290 @@ def cmd_manifest(args: argparse.Namespace) -> int:
 
 
 def cmd_reconcile(args: argparse.Namespace) -> int:
-    """Walk the pending-sidecar directory and reconcile stranded entries.
+    """Close the records of pending Runs, on the operator's word.
 
-    Used after a runtime crash, `kill -9`, or budget-exhaustion exit, where
-    the PreToolUse hook stamped a sidecar but PostToolUse never fired. Each
-    stranded sidecar is written to the Ledger as a failed Run with a
-    `failure_reason` naming the cause, then deleted.
+    A pending Run is normally written to the Ledger only on evidence of how
+    it ended. This command is for the ones that will never get any: a runtime
+    crash, a `kill -9`. A person asking is not such evidence, so every record
+    closed here is `unknown`: nothing shows how the Run ended, or that it
+    has. A Run that was seen to stop keeps the report of that stop and what
+    it reported. The time written is when the record was closed.
     """
     from datetime import timedelta
 
-    from metaensemble.hooks._common import db_path, jsonl_path, migration_sql, state_dir
-    from metaensemble.lib.ledger import Ledger
-    from metaensemble.lib.reconcile import reconcile_stale_pending
+    from metaensemble.hooks._common import state_dir
+    from metaensemble.lib.reconcile import settle_by_operator
 
+    older_than = timedelta(minutes=max(0, args.older_than_minutes))
+    closed = settle_by_operator(state_dir(), older_than=older_than, dry_run=args.dry_run)
     if args.dry_run:
-        # Dry-run path: count sidecars that would be reconciled without
-        # writing anything. Useful for `metaensemble reconcile --dry-run`
-        # to confirm cleanup before mutating the Ledger.
-        from metaensemble.lib.reconcile import _iter_pending
-        max_age = timedelta(minutes=max(0, args.older_than_minutes))
-        from datetime import datetime, timezone
-        cutoff = datetime.now(timezone.utc) - max_age
-        eligible: list[str] = []
-        for entry, pending in _iter_pending(state_dir()):
-            try:
-                ts = datetime.fromisoformat(pending.started_ts)
-                if ts.tzinfo is None:
-                    ts = ts.replace(tzinfo=timezone.utc)
-            except (TypeError, ValueError):
-                ts = datetime.fromtimestamp(entry.stat().st_mtime, tz=timezone.utc)
-            if ts <= cutoff:
-                eligible.append(pending.run_id)
-        print(f"Would reconcile {len(eligible)} pending sidecar(s) older than "
+        print(f"Would close {len(closed)} pending Run(s) older than "
               f"{args.older_than_minutes} minute(s).")
-        for run_id in eligible:
-            print(f"  - {run_id}")
+        for r in closed:
+            print(f"  - {r.run_id}")
+        return 0
+    print(f"Closed {len(closed)} pending Run(s).")
+    for r in closed:
+        print(f"  - {r.run_id}  task={r.task_id}  outcome={r.outcome}  reason={r.reason}")
+    return 0
+
+
+def cmd_decide(args: argparse.Namespace) -> int:
+    """Record what the Principal chose at a gate.
+
+    The cost gate holds or flags a dispatch; the quality gate flags a
+    Deliverable. Each shows four numbered options and the id to name here.
+    The choice is written to the Ledger once. Choosing option 1 for a
+    dispatch the cost gate holds lets that same dispatch proceed, once,
+    when it is sent again unchanged. The record cannot show who entered
+    the choice: the Coordinator enters it on the Principal's word.
+    """
+    from metaensemble.hooks._common import db_path, migration_sql, state_dir
+    from metaensemble.lib.decisions import (
+        DecisionError,
+        describe,
+        record_cost_decision,
+        record_quality_decision,
+    )
+    from metaensemble.lib.ledger import GATE_COST, Ledger
+
+    ledger = Ledger(db_path=db_path())
+    try:
+        ledger.initialize(migration_sql())
+        if args.gate == GATE_COST:
+            decision, follow = record_cost_decision(
+                ledger, state_dir(), args.run, args.option, args.note)
+        else:
+            decision, follow = record_quality_decision(ledger, args.run, args.option, args.note)
+    except DecisionError as exc:
+        print(f"decide: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        ledger.close()
+    over = " This lets through what the gate had held or flagged." if decision.overrode_gate else ""
+    print(f"Recorded for `{decision.run_id}` at the {decision.gate} gate: option {describe(decision)}.{over}")
+    print(follow)
+    return 0
+
+
+def _snapshot_before_upgrade(command: str, project: Path) -> bool:
+    """Snapshot a Ledger this version is about to bring up to date.
+
+    Returns False, having said why, when the Ledger is there and no snapshot
+    of it could be taken. The caller then changes nothing.
+    """
+    from metaensemble.lib.migration import SnapshotError, snapshot_before_schema_change
+
+    try:
+        snapshot = snapshot_before_schema_change(project)
+    except SnapshotError as exc:
+        print(f"{command}: the existing Ledger could not be snapshotted, so nothing was changed: {exc}",
+              file=sys.stderr)
+        return False
+    if snapshot is not None:
+        print(f"Existing Ledger snapshotted before it is brought up to date: {snapshot.path}")
+    return True
+
+
+def _maintenance_state_dir(command: str, path: str | None) -> Path | None:
+    """The state folder a snapshot command acts on, or None, having said why.
+
+    The adopted project the folder belongs to, else a state folder that is
+    already there (a project adopted by an earlier version). These commands
+    never create state in a folder that has none.
+    """
+    from metaensemble.lib.project import resolve_project
+
+    folder = Path(path).resolve() if path else Path.cwd()
+    if not folder.is_dir():
+        print(f"{command}: not a directory: {folder}", file=sys.stderr)
+        return None
+    ctx = resolve_project(cwd=folder)
+    if ctx is not None:
+        return ctx.state_dir
+    existing = folder / ".metaensemble" / "state"
+    if existing.is_dir():
+        return existing
+    print(f"{command}: {folder} is not inside a project that has adopted MetaEnsemble.", file=sys.stderr)
+    return None
+
+
+def cmd_backup(args: argparse.Namespace) -> int:
+    """Take a checked snapshot of the project's Ledger.
+
+    The snapshot goes through SQLite's backup interface, so it holds every
+    committed Run, including those still in the write-ahead log. It is compared
+    with the Ledger table by table and restored in a scratch folder before it
+    is reported as taken.
+    """
+    from metaensemble.lib.migration import SnapshotError, list_snapshots, take_snapshot
+
+    state = _maintenance_state_dir("backup", args.path)
+    if state is None:
+        return 2
+    if args.list:
+        snapshots = list_snapshots(state)
+        if not snapshots:
+            print("No snapshots.")
+            return 0
+        print("| Snapshot | Taken | Runs | Why |")
+        print("|---|---|---|---|")
+        for snapshot in snapshots:
+            print(f"| {snapshot.path.name} | {snapshot.created_at[:19]} | {snapshot.runs} | {snapshot.reason} |")
+        print(f"\nIn: {snapshots[0].path.parent}")
+        return 0
+    try:
+        snapshot = take_snapshot(
+            state, reason="manual", dest_root=Path(args.output).resolve() if args.output else None,
+        )
+    except SnapshotError as exc:
+        print(f"backup: {exc}", file=sys.stderr)
+        return 1
+    tables = ", ".join(f"{name} {table.rows}" for name, table in sorted(snapshot.digest.tables.items()))
+    print(f"Snapshot taken: {snapshot.path}")
+    print(f"  Rows: {tables}")
+    print(f"  Pending-Run records copied: {len(snapshot.pending)}")
+    print("  Compared with the Ledger table by table, and restored in a scratch folder to prove it restores.")
+    print(f"Restore it with: metaensemble restore {snapshot.path}")
+    return 0
+
+
+def cmd_restore(args: argparse.Namespace) -> int:
+    """Put a snapshot back as the project's Ledger.
+
+    The Ledger as it is now is snapshotted first, so the restore can be
+    undone and the Runs recorded since the snapshot are kept.
+    """
+    from metaensemble.lib.migration import (
+        SnapshotError, restore_snapshot, snapshots_root, verify_snapshot,
+    )
+
+    state = _maintenance_state_dir("restore", args.path)
+    if state is None:
+        return 2
+    wanted = Path(args.snapshot)
+    candidates = [wanted, snapshots_root(state) / args.snapshot]
+    snapshot_path = next((c for c in candidates if c.is_dir()), None)
+    if snapshot_path is None:
+        print(f"restore: no snapshot at {wanted} or {candidates[1]}. "
+              "List them with `metaensemble backup --list`.", file=sys.stderr)
+        return 1
+    try:
+        if args.dry_run:
+            snapshot = verify_snapshot(snapshot_path)
+            print(f"Would restore {snapshot.path}")
+            print(f"  taken {snapshot.created_at[:19]}, {snapshot.runs} Run(s); it still holds what it held then.")
+            print(f"  into {state / 'department.db'}, after snapshotting what is there now.")
+            print("Dry run: nothing was changed.")
+            return 0
+        result = restore_snapshot(state, snapshot_path)
+    except SnapshotError as exc:
+        print(f"restore: {exc}", file=sys.stderr)
+        return 1
+    print(f"Restored {result.snapshot.path}")
+    print(f"  The Ledger now holds {result.runs_restored} Run(s), as it did on {result.snapshot.created_at[:19]}.")
+    if result.kept_before is not None:
+        kind = "A plain copy of what was there (it could not be read)" if result.kept_before_is_raw \
+            else "What was there before"
+        print(f"  {kind} is kept at: {result.kept_before}")
+    if result.runs_set_aside:
+        print(f"  {len(result.runs_set_aside)} Run(s) recorded after the snapshot are not in the restored Ledger. "
+              "They are in the copy kept above.")
+    if result.pending_restored:
+        print(f"  Pending-Run records put back: {len(result.pending_restored)}")
+    return 0
+
+
+def _run_migration(project: Path) -> int:
+    from metaensemble.lib.migration import MigrationError, migrate_project
+
+    try:
+        result = migrate_project(project)
+    except MigrationError as exc:
+        print(f"migrate: {exc}", file=sys.stderr)
+        return 1
+    if not result.changed:
+        return 0
+    print("Completed the interrupted migration." if result.resumed else "Migrated.")
+    if result.snapshot is not None:
+        print(f"  Snapshot of the Ledger as it was: {result.snapshot}")
+        print("    compared with the Ledger table by table, and restored in a scratch folder")
+    print("  Ledger tables: " + ("brought up to date" if result.schema_changed else "already up to date"))
+    print("  Adoption record: " + ("written" if result.adoption_written else "already present"))
+    if result.inventory is not None:
+        print(f"  Inventory of the {result.legacy_runs} Run(s) recorded before this version: {result.inventory}")
+    if result.markers_removed:
+        print(f"  Dispatch markers removed: {result.markers_removed}")
+    for note in result.notes:
+        print(f"  Note: {note}")
+    print("To undo: metaensemble migrate --rollback")
+    return 0
+
+
+def cmd_migrate(args: argparse.Namespace) -> int:
+    """Move a project adopted by an earlier version to this one.
+
+    Reports what it finds first. With `--dry-run` it stops there. Otherwise it
+    snapshots the Ledger and proves the snapshot restores, brings the Ledger's
+    tables up to date, writes the adoption record and an inventory of the Runs
+    recorded so far, and removes dispatch markers that no longer mean
+    anything. Safe to run again: a migrated project is left untouched, and an
+    interrupted run is picked up where it stopped.
+    """
+    from metaensemble.lib.migration import (
+        MigrationError, inspect_project, render_findings, render_plan, rollback_migration,
+    )
+
+    project = Path(args.path).resolve() if args.path else Path.cwd()
+    if not project.is_dir():
+        print(f"migrate: project path is not a directory: {project}", file=sys.stderr)
+        return 1
+
+    if args.rollback:
+        try:
+            undone = rollback_migration(project)
+        except MigrationError as exc:
+            print(f"migrate: {exc}", file=sys.stderr)
+            return 1
+        print(f"Rolled back the migration of {undone.project}")
+        if undone.restore is not None:
+            restore = undone.restore
+            print(f"  Ledger restored from: {restore.snapshot.path} ({restore.runs_restored} Run(s))")
+            if restore.kept_before is not None:
+                print(f"  The Ledger as it was just now is kept at: {restore.kept_before}")
+            if restore.runs_set_aside:
+                print(f"  {len(restore.runs_set_aside)} Run(s) recorded since the migration are not in the "
+                      "restored Ledger. They are in the copy kept above.")
+        else:
+            print("  The project had no Ledger before the migration; the one created since is left in place.")
+        if undone.adoption_removed:
+            print("  Adoption record removed: this version's hooks no longer act in this folder.")
+        if undone.inventory_removed:
+            print("  Inventory removed.")
         return 0
 
-    ledger = Ledger(db_path=db_path(), jsonl_path=jsonl_path())
-    ledger.initialize(migration_sql())
-    reconciled = reconcile_stale_pending(
-        ledger,
-        state_dir(),
-        max_age=timedelta(minutes=max(0, args.older_than_minutes)),
-    )
-    ledger.close()
-    print(f"Reconciled {len(reconciled)} pending sidecar(s).")
-    for r in reconciled:
-        print(f"  - {r.run_id}  task={r.task_id}  reason={r.reason}")
-    return 0
+    findings = inspect_project(project)
+    print(render_findings(findings))
+    print()
+    action = findings.action
+    if args.dry_run or action == "nothing":
+        print(render_plan(findings))
+        if args.dry_run:
+            print("\nDry run: nothing was changed.")
+            return 0 if action in ("migrate", "resume", "nothing") else 1
+        return 0
+    return _run_migration(project)
 
 
 def cmd_relaunch(args: argparse.Namespace) -> int:
     """Print the relaunch context for an Executor, without dispatching a new Run."""
-    from metaensemble.hooks._common import db_path, jsonl_path, migration_sql
+    from metaensemble.hooks._common import db_path, migration_sql, project_root
     from metaensemble.lib.ledger import Ledger
     from metaensemble.lib.relaunch import prepare_relaunch, render_relaunch_context
 
-    ledger = Ledger(db_path=db_path(), jsonl_path=jsonl_path())
+    ledger = Ledger(db_path=db_path())
     ledger.initialize(migration_sql())
-    ctx = prepare_relaunch(ledger, args.alias, full=args.full)
+    ctx = prepare_relaunch(ledger, args.alias, full=args.full, project_root=project_root())
     ledger.close()
     if ctx is None:
         print(f"No Executor with alias `{args.alias}`.", file=sys.stderr)
@@ -644,6 +872,12 @@ def cmd_adopt(args: argparse.Namespace) -> int:
     if not project.is_dir():
         print(f"adopt: project path is not a directory: {project}", file=sys.stderr)
         return 1
+    from metaensemble.lib.project import refuses_adoption, write_adoption
+
+    refusal = refuses_adoption(project)
+    if refusal:
+        print(f"adopt: {refusal}.", file=sys.stderr)
+        return 1
 
     # Snapshot pre-adoption state so we can name the side effects honestly.
     # The previous copy ("Unchanged. 0 action(s) applied") was misleading
@@ -656,6 +890,48 @@ def cmd_adopt(args: argparse.Namespace) -> int:
 
     print(f"Adopting project: {project}")
     print(f"User-level layout (inherited): {layout.value}")
+
+    from metaensemble.lib.project import (
+        adoption_copied_from,
+        adoption_made_for,
+        has_legacy_adoption,
+        has_unrecognized_adoption,
+    )
+
+    if has_unrecognized_adoption(project):
+        made_for = adoption_made_for(project)
+        if made_for is None:
+            # A record that came with the folder. Adopting here is what makes
+            # this machine recognize it.
+            print("This folder carries an adoption record that was not made on this machine. "
+                  + ("`adopt` would make this machine recognize it."
+                     if args.dry_run else "Adopting it here makes this machine recognize it."))
+        elif adoption_copied_from(project) is not None:
+            # A copy of a project that is still adopted where it was. The copy
+            # becomes a project of its own and the original keeps its adoption.
+            print(f"This folder carries the adoption record of `{made_for}`, which is still adopted there. "
+                  + ("`adopt` would give this copy an adoption record of its own."
+                     if args.dry_run else
+                     "Adopting it here gives this copy an adoption record of its own; "
+                     "the original stays adopted."))
+        else:
+            # The project was moved. Adopting here records where it is now.
+            print(f"This folder carries an adoption record that was made for `{made_for}`, "
+                  "which no longer holds the project. "
+                  + ("`adopt` would record this folder as where the project is now."
+                     if args.dry_run else "Adopting it here records this folder as where the project is now."))
+    if has_legacy_adoption(project):
+        # Adopted by an earlier release: its Ledger is snapshotted and brought
+        # up to date by the migration, never as a side effect of adopting.
+        if args.dry_run:
+            print("This project was adopted by an earlier version. `adopt` would migrate it first; "
+                  "`metaensemble migrate --dry-run` shows what that does.")
+        else:
+            print("This project was adopted by an earlier version. Migrating it first.")
+            if _run_migration(project) != 0:
+                return 1
+    elif not args.dry_run and not _snapshot_before_upgrade("adopt", project):
+        return 1
 
     survey_result = survey(project=project, write_report=not args.dry_run)
     if survey_result.report_path:
@@ -704,6 +980,11 @@ def cmd_adopt(args: argparse.Namespace) -> int:
     report = apply_install(project_plan, project=project, dry_run=False)
     state_verb = "initialized" if not project_state_existed else "refreshed"
     print(f"Project state {state_verb}: {project_dir}/")
+    if not report.errors:
+        # The adoption record is what makes this folder a project. Only this
+        # command (and `migrate`, for projects adopted before 0.4.0) writes it.
+        record = write_adoption(project)
+        print(f"Adoption record: {project_dir / 'adoption.json'} (adopted {record.adopted_at[:10]})")
     if not report.applied and not report.errors:
         print(
             "Install actions: 0 applied "
@@ -758,6 +1039,11 @@ def cmd_unadopt(args: argparse.Namespace) -> int:
         scope="project",
         dry_run=args.dry_run,
     )
+    if not args.dry_run and not report.errors:
+        from metaensemble.lib.project import remove_adoption
+
+        if remove_adoption(project):
+            print("Adoption record removed: the hooks no longer act in this folder.")
     verb = "Would reverse" if args.dry_run else "Reversed"
     print(f"{verb} {len(report.applied)} action(s) at project scope.")
     _print_action_report(
@@ -1248,17 +1534,90 @@ def main(argv: list[str] | None = None) -> int:
 
     p_reconcile = sub.add_parser(
         "reconcile",
-        help="Reconcile stranded pending-Run sidecars into the Ledger",
+        help="Close the records of pending Runs as `unknown` (for Runs that will never report)",
     )
     p_reconcile.add_argument(
         "--older-than-minutes", type=int, default=0,
-        help="Only reconcile sidecars older than N minutes (default: 0 = all).",
+        help="Only close records of Runs dispatched more than N minutes ago (default: 0 = all).",
     )
     p_reconcile.add_argument(
         "--dry-run", action="store_true",
-        help="Report what would be reconciled without writing to the Ledger.",
+        help="Report which records would be closed without writing to the Ledger.",
     )
     p_reconcile.set_defaults(func=cmd_reconcile)
+
+    p_decide = sub.add_parser(
+        "decide",
+        help="Record what the Principal chose at the cost gate or the quality gate",
+    )
+    p_decide.add_argument(
+        "run",
+        help="The id the gate showed: of the dispatch it held or flagged, or of the Run "
+             "whose Deliverable it flagged. The start of the id is enough if it is unambiguous.",
+    )
+    p_decide.add_argument("--gate", required=True, choices=("cost", "quality"))
+    p_decide.add_argument("--option", required=True, type=int, choices=(1, 2, 3, 4),
+                          help="The number of the option the Principal chose.")
+    p_decide.add_argument("--note", default=None, help="A few words on why, kept with the record.")
+    p_decide.set_defaults(func=cmd_decide)
+
+    p_migrate = sub.add_parser(
+        "migrate",
+        help="Move a project adopted by an earlier version to this one "
+             "(snapshots the Ledger first; safe to run twice)",
+    )
+    p_migrate.add_argument(
+        "path", nargs="?", default=None,
+        help="Path to the project (default: current directory).",
+    )
+    p_migrate_mode = p_migrate.add_mutually_exclusive_group()
+    p_migrate_mode.add_argument(
+        "--dry-run", action="store_true",
+        help="Report what was found and what would be done, and change nothing.",
+    )
+    p_migrate_mode.add_argument(
+        "--rollback", action="store_true",
+        help="Undo the migration: put back the snapshot it took and remove what it added.",
+    )
+    p_migrate.set_defaults(func=cmd_migrate)
+
+    p_backup = sub.add_parser(
+        "backup",
+        help="Take a checked snapshot of the project's Ledger "
+             "(through SQLite's backup interface)",
+    )
+    p_backup.add_argument(
+        "path", nargs="?", default=None,
+        help="Path to the project (default: current directory).",
+    )
+    p_backup.add_argument(
+        "-o", "--output", default=None,
+        help="Folder to write the snapshot into (default: the project's `.metaensemble/snapshots/`).",
+    )
+    p_backup.add_argument(
+        "--list", action="store_true",
+        help="List the project's snapshots and take none.",
+    )
+    p_backup.set_defaults(func=cmd_backup)
+
+    p_restore = sub.add_parser(
+        "restore",
+        help="Put a snapshot back as the project's Ledger "
+             "(what is there now is snapshotted first)",
+    )
+    p_restore.add_argument(
+        "snapshot",
+        help="A snapshot folder, or the name of one under the project's `.metaensemble/snapshots/`.",
+    )
+    p_restore.add_argument(
+        "path", nargs="?", default=None,
+        help="Path to the project (default: current directory).",
+    )
+    p_restore.add_argument(
+        "--dry-run", action="store_true",
+        help="Check the snapshot and say what would be restored, and change nothing.",
+    )
+    p_restore.set_defaults(func=cmd_restore)
 
     p_relaunch = sub.add_parser(
         "relaunch",
@@ -1437,7 +1796,15 @@ def main(argv: list[str] | None = None) -> int:
             migrate_vocabulary_state()
         except Exception:  # nosec B110 — migration must not break the CLI
             pass
-    return args.func(args)
+    from metaensemble.hooks._common import NoProject
+
+    try:
+        return args.func(args)
+    except NoProject as exc:
+        # A command that needs project state, run outside an adopted project.
+        # It says so and creates nothing.
+        print(f"metaensemble: {exc}", file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":

@@ -232,7 +232,12 @@ def test_session_summary_includes_run_level_outputs(state_root):
     )
     ledger.close()
 
-    code, out, _ = _invoke("session_summary.py", {}, state_root)
+    # The digest lists files that still exist in the project.
+    project = state_root.parent / "project"
+    (project / ".github").mkdir(parents=True)
+    (project / "CODE_OF_CONDUCT.md").write_text("# Code of conduct\n")
+    (project / ".github" / "CODEOWNERS").write_text("* @owner\n")
+    code, out, _ = _invoke("session_summary.py", {}, state_root, cwd=project)
 
     assert code == 0
     payload = json.loads(out)
@@ -312,8 +317,9 @@ def test_pre_task_auto_short_prompt(state_root):
 def test_pre_task_notify_surfaces_structured_options(state_root):
     """A prompt sized between the soft and hard thresholds should NOTIFY,
     proceed (exit 0), and surface the same structured options BLOCK would,
-    so the Principal can intercept without having to invent the right
-    action under time pressure.
+    so the Principal can change course without having to invent the right
+    action under time pressure. The notice says the dispatch has started:
+    the gate does not pause a dispatch it only flags.
 
     Soft threshold is 20% of 88k capacity = ~17.6k tokens (70.4k chars
     at the 4-char-per-token estimate); hard is 40% = ~35.2k tokens.
@@ -343,9 +349,15 @@ def test_pre_task_notify_surfaces_structured_options(state_root):
     assert "Drop the model tier" in msg
     assert "Split the Task" in msg
     assert "Send the Manifest back for revision" in msg
-    assert "Default: proceed" in msg
+    assert "Default: proceed. The dispatch has started" in msg
+    assert "in a moment" not in msg, "the notice promises a pause the gate does not make"
     # NOTIFY proceeds — it must not carry a native permission decision.
-    assert "hookSpecificOutput" not in payload
+    # What it does carry is the same surface for the Coordinator to read:
+    # `systemMessage` is shown to the person only.
+    specific = payload["hookSpecificOutput"]
+    assert "permissionDecision" not in specific
+    assert specific["hookEventName"] == "PreToolUse"
+    assert msg in specific["additionalContext"]
     # Sentinel for the Coordinator to surface.
     notifies_dir = state_root / "notifies"
     assert notifies_dir.exists()
@@ -770,6 +782,13 @@ def test_dispatch_project_marker_routes_run_to_target_ledger(tmp_path):
     target_project.mkdir(parents=True)
     _open_ledger(dev_state).close()
     _open_ledger(target_state).close()
+    # A named project is used only if it has adopted the framework.
+    from metaensemble.lib.project import register_adoption, write_adoption
+
+    record = write_adoption(target_project, framework_version="test")
+    # The hook below runs with its own home directory; the adoption has to
+    # be on that machine's list too.
+    register_adoption(record, target_project, home=dev_state.parent)
 
     prompt = f"[project: {target_project}] implement the requested change"
     code, out, _ = _invoke(
@@ -850,6 +869,8 @@ def test_file_event_blocks_outside_active_project_root(state_root):
             "hook_event_name": "PreToolUse",
             "tool_name": "Edit",
             "session_id": "sess-boundary",
+            # A tool call made by a subagent carries the runtime's agent id.
+            "agent_id": "agent-under-test",
             "cwd": str(project_root),
             "tool_input": {"file_path": "../outside.css"},
         },
@@ -903,6 +924,8 @@ def test_file_event_blocks_metaensemble_owned_overlap_surface(tmp_path):
             "hook_event_name": "PreToolUse",
             "tool_name": "Edit",
             "session_id": "sess-overlap-owned",
+            # A tool call made by a subagent carries the runtime's agent id.
+            "agent_id": "agent-under-test",
             "cwd": str(project_root),
             "tool_input": {"file_path": "docs/work-log.md"},
         },
@@ -1057,6 +1080,8 @@ def test_file_event_blocks_other_claude_project_state_write(state_root):
             "hook_event_name": "PreToolUse",
             "tool_name": "Write",
             "session_id": "sess-other-claude-state",
+            # A tool call made by a subagent carries the runtime's agent id.
+            "agent_id": "agent-under-test",
             "cwd": str(project_root),
             "tool_input": {"file_path": str(runtime_file)},
         },
@@ -1101,7 +1126,9 @@ def test_file_event_records_files_touched_for_post_task(state_root):
             {
                 "hook_event_name": event_name,
                 "tool_name": "Edit",
-                "session_id": "sess-file-child",
+                "session_id": "sess-file",
+                # A tool call made by a subagent carries the runtime's agent id.
+                "agent_id": "agent-file",
                 "cwd": str(project_root),
                 "tool_input": {"file_path": "src/app.css"},
                 "tool_response": "ok",
@@ -1118,7 +1145,10 @@ def test_file_event_records_files_touched_for_post_task(state_root):
             "tool_name": "Task",
             "session_id": "sess-file",
             "tool_input": {"subagent_type": "frontend"},
-            "tool_response": "Done.",
+            "tool_response": {
+                "status": "completed", "agentId": "agent-file",
+                "content": [{"type": "text", "text": "Done."}],
+            },
         },
         state_root,
         cwd=project_root,

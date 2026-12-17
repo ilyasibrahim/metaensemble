@@ -35,11 +35,41 @@ _DEFAULT_THRESHOLDS = {
     "window_capacity_tokens": 88_000,
 }
 
+# What the cost gate holds for the Principal whatever it costs. The gate
+# judges dispatches, so an entry describes what a dispatch asks for. Entries
+# written for earlier versions described single commands and file writes
+# ("Bash matching ...", "Write to existing files", "any non-localhost network
+# call"); they are still read, and they never match a dispatch.
 _DEFAULT_IRREVERSIBLE_ACTIONS = [
-    "Write to existing files",
-    r"Bash matching git push|rm |DROP |DELETE ",
-    "any non-localhost network call",
+    "Dispatch matching git push|force-push|force push|rm -rf|drop table|drop database|truncate table",
 ]
+
+
+def _describes_a_single_command(entry: str) -> bool:
+    """An entry in one of the forms earlier versions shipped."""
+    return entry.startswith("Bash matching ") or entry in (
+        "Write to existing files",
+        "any non-localhost network call",
+    )
+
+
+def _irreversible_actions_in_force(configured: Any) -> list[str]:
+    """The list the gate works from.
+
+    A project adopted with an earlier version has that version's three
+    entries in its own `budgets.yaml`. None of them can match a dispatch, so
+    a list made up only of such entries says nothing about dispatches, and
+    the default entry is added to it. An empty list is a choice: nothing is
+    matched. A key with no value is read as the default.
+    """
+    if configured is None:
+        return list(_DEFAULT_IRREVERSIBLE_ACTIONS)
+    if isinstance(configured, str):
+        configured = [configured]
+    entries = [str(e) for e in configured if e is not None]
+    if entries and all(_describes_a_single_command(e) for e in entries):
+        return entries + list(_DEFAULT_IRREVERSIBLE_ACTIONS)
+    return entries
 
 _DEFAULT_NOVELTY = {
     "treat_first_run_of_pattern_as_block": True,
@@ -85,8 +115,23 @@ class BudgetConfig:
     auto_calibrate_capacity: bool = True
 
 
-def _load_yaml_if_exists(path: Path) -> dict[str, Any]:
-    if not path.exists():
+def _project_config_path(filename: str) -> Path | None:
+    """The adopted project's copy of a config file, or None outside a project.
+
+    The project is found by the one resolution rule, never from the bare
+    working directory: a session that has moved into a subfolder, or that
+    started above the project, still reads the project's own settings.
+    """
+    from metaensemble.lib.project import resolve_project
+
+    ctx = resolve_project(None)
+    if ctx is None:
+        return None
+    return ctx.root / ".metaensemble" / filename
+
+
+def _load_yaml_if_exists(path: Path | None) -> dict[str, Any]:
+    if path is None or not path.exists():
         return {}
     with path.open() as f:
         return yaml.safe_load(f) or {}
@@ -119,7 +164,7 @@ def load_budget_config(
     if user_path is None:
         user_path = Path.home() / ".metaensemble" / "budgets.yaml"
     if project_path is None:
-        project_path = Path.cwd() / ".metaensemble" / "budgets.yaml"
+        project_path = _project_config_path("budgets.yaml")
 
     core_defaults = {
         "thresholds": dict(_DEFAULT_THRESHOLDS),
@@ -156,7 +201,7 @@ def load_budget_config(
             thresholds.get("window_capacity_tokens",
                            _DEFAULT_THRESHOLDS["window_capacity_tokens"])
         ),
-        irreversible_actions=list(
+        irreversible_actions=_irreversible_actions_in_force(
             merged.get("irreversible_actions", _DEFAULT_IRREVERSIBLE_ACTIONS)
         ),
         novelty_block_first_run=bool(
@@ -386,7 +431,7 @@ def load_quality_config(
     if user_path is None:
         user_path = Path.home() / ".metaensemble" / "quality.yaml"
     if project_path is None:
-        project_path = Path.cwd() / ".metaensemble" / "quality.yaml"
+        project_path = _project_config_path("quality.yaml")
 
     core_defaults = {axis: dict(values) for axis, values in _DEFAULT_QUALITY.items()}
     merged = _merge(core_defaults, _load_yaml_if_exists(user_path))

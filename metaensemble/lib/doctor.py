@@ -23,14 +23,26 @@ Checks shipped today:
         produce a working Draft 2020-12 validator. A corrupted schema
         would cause every Manifest to fail validation with an
         unhelpful error.
-  - C4 (project-context only): `.metaensemble/state/` exists in cwd,
-        the Ledger DB is initialized, and the JSONL mirror is present
-        or creatable.
+  - C4 (project-context only): the project this folder belongs to has
+        an adoption record and an initialized Ledger. A project adopted
+        by an earlier version is pointed at `metaensemble migrate`.
   - C5 (project-context only): The hook error log under
         `.metaensemble/hooks/log.jsonl` is tailed; the last few
         entries are surfaced. A populated log is not itself a failure
         — it is the place a curious user should look — but recurring
         identical errors indicate a real regression.
+  - C14: state folders in places that never adopted the framework, and
+        projects adopted by an earlier version that are not migrated.
+        Reported only; nothing is changed.
+  - C15: the launcher keeps the session's folder off the import path.
+  - C16: dispatch markers left by earlier versions (`--fix` removes
+        the ones that no longer mean anything).
+  - C17: the runtime version the recorded Runs came from, against the
+        versions this release was tested on.
+
+The project checks look at the adopted project the current folder
+belongs to, so they give the same answer from a subfolder. Outside an
+adopted project they look at the folder itself.
 
 The doctor returns a non-zero exit code when at least one check is in
 the `FAIL` state. `WARN` states pass with messaging. The output is
@@ -87,6 +99,26 @@ class DoctorReport:
 
 def _is_macos() -> bool:
     return platform.system() == "Darwin"
+
+
+def _doctor_project() -> tuple[Path, Path, bool]:
+    """What the project checks look at: (folder, state folder, adopted).
+
+    The adopted project the current folder belongs to, so a run from a
+    subfolder looks at the project and not at the subfolder. Outside an
+    adopted project, the folder itself: state an earlier version left there
+    can still be inspected, and C4 says that it is not adopted.
+    """
+    from metaensemble.lib.project import resolve_project
+
+    cwd = Path.cwd()
+    try:
+        ctx = resolve_project(cwd=cwd)
+    except Exception:  # nosec B110 - the doctor must not fail on a resolution error
+        ctx = None
+    if ctx is not None:
+        return ctx.root, ctx.state_dir, True
+    return cwd, cwd / ".metaensemble" / "state", False
 
 
 def _venv_site_packages() -> Path | None:
@@ -303,6 +335,40 @@ def _legacy_check_pth_files(*, fix: bool = False) -> CheckResult:
     )
 
 
+def _hook_script_name(command: str) -> str | None:
+    import shlex
+
+    try:
+        parts = shlex.split(command)
+    except ValueError:
+        return None
+    return Path(parts[-1]).name if parts else None
+
+
+def _missing_hook_registrations(commands: list[tuple[str, str]]) -> list[str]:
+    """Hook registrations this version expects and settings.json lacks.
+
+    Only reported once setup has run: with none of this framework's hooks
+    registered there is nothing to compare against.
+    """
+    try:
+        from metaensemble.lib.installer import _metaensemble_hook_entries
+
+        expected = {
+            (event, _hook_script_name(hook.get("command", "")))
+            for event, entries in _metaensemble_hook_entries().items()
+            for entry in entries
+            for hook in entry.get("hooks", [])
+        }
+    except Exception:  # nosec B110 - a comparison that cannot be made is not a finding
+        return []
+    ours = {name for _event, name in expected if name}
+    have = {(event, _hook_script_name(cmd)) for event, cmd in commands}
+    if not any(name in ours for _event, name in have):
+        return []
+    return sorted(f"{event} → {name}" for event, name in expected - have if name)
+
+
 def check_hook_wiring() -> CheckResult:
     """C2: Each hook command's interpreter and script exist on disk."""
     settings = _read_settings()
@@ -375,6 +441,21 @@ def check_hook_wiring() -> CheckResult:
             broken.append(f"{event}: script `{script}` not found")
 
     if not broken:
+        missing = _missing_hook_registrations(commands)
+        if missing:
+            return CheckResult(
+                check_id="C2",
+                title="Hook scripts wired correctly in ~/.claude/settings.json",
+                status="WARN",
+                detail=(
+                    f"All {len(commands)} hook command(s) point at existing interpreter and script, "
+                    f"but this version registers {len(missing)} more that settings.json does not have: "
+                    + ", ".join(missing)
+                    + ". Until they are registered, a Run whose end is not seen at a turn end stays "
+                    "pending, and a standing Executor is not handed its history."
+                ),
+                remediation="Run `metaensemble user-setup` again. It adds the missing registrations and keeps yours.",
+            )
         return CheckResult(
             check_id="C2",
             title="Hook scripts wired correctly in ~/.claude/settings.json",
@@ -422,8 +503,8 @@ def check_schemas() -> CheckResult:
 
 
 def check_project_state() -> CheckResult:
-    """C4: The current project has an initialized .metaensemble/ tree."""
-    state_dir = Path.cwd() / ".metaensemble" / "state"
+    """C4: The project this folder belongs to is adopted and has a Ledger."""
+    root, state_dir, adopted = _doctor_project()
     if not state_dir.exists():
         return CheckResult(
             check_id="C4",
@@ -517,11 +598,75 @@ def check_project_state() -> CheckResult:
             remediation="Run `metaensemble init --force` to apply migrations.",
         )
 
+    if not adopted:
+        from metaensemble.lib.project import (
+            has_legacy_adoption,
+            has_unrecognized_adoption,
+            unrecognized_adoption_reason,
+        )
+
+        if has_unrecognized_adoption(root):
+            return CheckResult(
+                check_id="C4",
+                title="Project state directory initialized",
+                status="WARN",
+                detail=f"{root} {unrecognized_adoption_reason(root)}. The hooks do not act here.",
+                remediation=(
+                    "If you trust this folder, run `metaensemble adopt` here. Adopting means its "
+                    "`.metaensemble/` is trusted, including any check commands in `quality.yaml`, "
+                    "so read that file first."
+                ),
+            )
+        if has_legacy_adoption(root):
+            return CheckResult(
+                check_id="C4",
+                title="Project state directory initialized",
+                status="WARN",
+                detail=(
+                    f"{root} was adopted by an earlier version and has no adoption record. "
+                    "This version's hooks record nothing here until the project is migrated."
+                ),
+                remediation=(
+                    "Run `metaensemble migrate --dry-run` from the project root to see what a "
+                    "migration does, then `metaensemble migrate`. It snapshots the Ledger first "
+                    "and can be undone with `metaensemble migrate --rollback`."
+                ),
+            )
+        return CheckResult(
+            check_id="C4",
+            title="Project state directory initialized",
+            status="WARN",
+            detail=(
+                f"{state_dir} is there, but {root} has no adoption record, so the hooks do not "
+                "act in this folder."
+            ),
+            remediation=(
+                "If this folder should be a project, run `metaensemble adopt` here. If it should "
+                "not, the state folder is a leftover; C14 lists it."
+            ),
+        )
+
+    detail = f"{state_dir} present with the Ledger's tables."
+    try:
+        from metaensemble.lib.migration import read_ledger_facts
+        from metaensemble.lib.project import read_adoption
+
+        record = read_adoption(root)
+        if record is not None:
+            detail += f" Adopted {record.adopted_at[:10]} with version {record.framework_version}."
+        gaps = read_ledger_facts(db).schema_gaps
+        if gaps:
+            detail += (
+                f" {len(gaps)} table change(s) from a newer version are applied the next time the "
+                "Ledger is opened."
+            )
+    except Exception:  # nosec B110 - extra detail only
+        pass
     return CheckResult(
         check_id="C4",
         title="Project state directory initialized",
         status="OK",
-        detail=f"{state_dir} present with all four Ledger tables.",
+        detail=detail,
     )
 
 
@@ -540,7 +685,7 @@ def check_hook_log(
     accumulated noise months ago (e.g. from a since-fixed leak) must not
     warn forever; a burst this week must.
     """
-    log_path = Path.cwd() / ".metaensemble" / "hooks" / "log.jsonl"
+    log_path = _doctor_project()[1].parent / "hooks" / "log.jsonl"
     if not log_path.exists():
         return CheckResult(
             check_id="C5",
@@ -977,33 +1122,6 @@ def _parse_doctor_ts(raw: object) -> datetime | None:
     return dt.astimezone(timezone.utc)
 
 
-def _stale_pending_sidecars(
-    pending_path: Path,
-    *,
-    older_than: timedelta,
-) -> list[str]:
-    if not pending_path.exists():
-        return []
-    cutoff = datetime.now(timezone.utc) - older_than
-    stale: list[str] = []
-    for entry in pending_path.glob("*.json"):
-        ts: datetime | None = None
-        try:
-            payload = json.loads(entry.read_text())
-            if isinstance(payload, dict):
-                ts = _parse_doctor_ts(payload.get("started_ts"))
-        except (OSError, json.JSONDecodeError):
-            ts = None
-        if ts is None:
-            try:
-                ts = datetime.fromtimestamp(entry.stat().st_mtime, tz=timezone.utc)
-            except OSError:
-                continue
-        if ts <= cutoff:
-            stale.append(entry.stem)
-    return stale
-
-
 def _read_run_rows(db_path: Path, run_ids: set[str]) -> dict[str, tuple[str, str | None]]:
     if not run_ids:
         return {}
@@ -1024,25 +1142,34 @@ def _read_run_rows(db_path: Path, run_ids: set[str]) -> dict[str, tuple[str, str
     return {str(row[0]): (str(row[1]), row[2]) for row in rows}
 
 
-def _recent_reconciled_rows(db_path: Path, since: datetime) -> list[str]:
+def _recent_unobserved_rows(db_path: Path, since: datetime) -> list[str]:
+    """Recent Runs that were closed without anything showing how they ended.
+
+    A Run recorded as interrupted because its session was seen to end is not
+    one of these: that end was observed.
+    """
     import sqlite3
 
     uri = f"{db_path.resolve(strict=False).as_uri()}?mode=ro"
     conn = sqlite3.connect(uri, uri=True)
     try:
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(runs)").fetchall()}
+        legacy = (
+            "(outcome IN ('interrupted', 'budget_exceeded') "
+            "OR failure_reason LIKE '%before PostToolUse%' "
+            "OR failure_reason LIKE '%stale sidecar%')"
+        )
+        if "end_evidence" in columns:
+            where = (
+                "(end_evidence IN ('not_listed', 'turn_ended', 'horizon') "
+                f"OR (end_evidence IS NULL AND {legacy}))"
+            )
+        else:
+            where = legacy
         rows = conn.execute(
-            """
-            SELECT run_id, outcome, failure_reason
-            FROM runs
-            WHERE ended_ts >= ?
-              AND (
-                outcome IN ('interrupted', 'budget_exceeded')
-                OR failure_reason LIKE '%before PostToolUse%'
-                OR failure_reason LIKE '%stale sidecar%'
-              )
-            ORDER BY ended_ts DESC
-            LIMIT 10
-            """,
+            # `where` is one of two fixed fragments built above. Not an injection surface.
+            f"SELECT run_id, outcome, failure_reason FROM runs WHERE ended_ts >= ? AND {where} "  # nosec B608
+            "ORDER BY ended_ts DESC LIMIT 10",
             (since.isoformat(),),
         ).fetchall()
     finally:
@@ -1056,10 +1183,9 @@ def _recent_reconciled_rows(db_path: Path, since: datetime) -> list[str]:
 def check_ledger_recording_health() -> CheckResult:
     """C10: surface failed Run recording rather than burying it in hook logs."""
     cwd = Path.cwd()
-    state_path = cwd / ".metaensemble" / "state"
-    log_path = cwd / ".metaensemble" / "hooks" / "log.jsonl"
+    state_path = _doctor_project()[1]
+    log_path = state_path.parent / "hooks" / "log.jsonl"
     db = state_path / "department.db"
-    pending_path = state_path / "pending"
     source = f"cwd={cwd}; state={state_path}; log={log_path}"
 
     if not state_path.exists():
@@ -1082,7 +1208,7 @@ def check_ledger_recording_health() -> CheckResult:
         failures = read_post_task_failed_log_entries(log_path, since=since)
         run_ids = {entry.run_id for entry in failures if entry.run_id}
         runs = _read_run_rows(db, run_ids)
-        reconciled = _recent_reconciled_rows(db, since)
+        unobserved = _recent_unobserved_rows(db, since)
     except Exception as exc:
         return CheckResult(
             check_id="C10",
@@ -1099,11 +1225,6 @@ def check_ledger_recording_health() -> CheckResult:
             matched_recording_failed += 1
             continue
         unmatched.append(entry)
-
-    stale_pending = _stale_pending_sidecars(
-        pending_path,
-        older_than=timedelta(hours=1),
-    )
 
     if unmatched:
         sample = "; ".join(
@@ -1127,15 +1248,10 @@ def check_ledger_recording_health() -> CheckResult:
         )
 
     warnings: list[str] = []
-    if stale_pending:
+    if unobserved:
         warnings.append(
-            f"{len(stale_pending)} stale pending sidecar(s): "
-            + ", ".join(stale_pending[:5])
-        )
-    if reconciled:
-        warnings.append(
-            f"{len(reconciled)} recent reconciled incomplete Run row(s): "
-            + "; ".join(reconciled[:3])
+            f"{len(unobserved)} Run(s) in the last 24 hours were closed with nothing showing "
+            "how they ended: " + "; ".join(unobserved[:3])
         )
     if warnings:
         return CheckResult(
@@ -1154,9 +1270,9 @@ def check_ledger_recording_health() -> CheckResult:
         title="Ledger recording health",
         status="OK",
         detail=(
-            "No unmatched recent post-task recording failures or stale pending "
-            f"sidecars. Matched recording_failed log pairs: "
-            f"{matched_recording_failed}. {source}."
+            "No unmatched recent post-task recording failures, and no recent Run "
+            "closed without evidence of how it ended. Matched recording_failed log "
+            f"pairs: {matched_recording_failed}. {source}."
         ),
     )
 
@@ -1372,21 +1488,23 @@ def check_pending_sidecar_hygiene(
     stale_after: timedelta = timedelta(hours=24),
     now: datetime | None = None,
 ) -> CheckResult:
-    """C13: surface quarantined and stale pending sidecars.
+    """C13: surface quarantined and long-pending sidecars.
 
-    Reconcile moves a sidecar it cannot turn into a Run row to
-    `<state>/pending/quarantine/` and logs the move once
-    (`reconcile-sidecar-quarantined`); after that, nothing tells the
-    Principal the evidence file exists. Pending sidecars older than
-    `stale_after` are a different signal: the session-start reconcile
-    sweeps anything past one hour, so a sidecar that survived a full day
-    means the sweep is not running (hooks unwired, or no session started
-    since the run was stranded). Age mirrors reconcile's logic — the
-    sidecar's `started_ts`, file mtime as fallback. Sidecars that do not
-    parse as JSON count toward the WARN instead of raising: every
-    reconcile pass skips them silently, so only a human can remove them.
+    A pending record the Ledger refuses is moved to
+    `<state>/pending/quarantine/` and the move is logged once
+    (`pending-run-quarantined`); after that, nothing tells the Principal
+    the file exists. A record that has been pending for longer than
+    `stale_after` is a different signal. A Run stays pending until there is
+    evidence of how it ended, and its record is closed as `unknown` at the
+    first session start after the horizon (seven days by default, a retention
+    setting and not a sign that the Run ended), so a day-old record is not wrong.
+    It is worth a look: the session it belonged to may have died without
+    being seen to end. Age is the record's `started_ts`, file mtime as
+    fallback. Records that do not parse as JSON count toward the WARN
+    instead of raising: nothing can settle them, so only a human can remove
+    them.
     """
-    state_dir = Path.cwd() / ".metaensemble" / "state"
+    state_dir = _doctor_project()[1]
     pending_path = state_dir / "pending"
     quarantine_path = pending_path / "quarantine"
     stale_hours = stale_after.total_seconds() / 3600
@@ -1459,7 +1577,7 @@ def check_pending_sidecar_hygiene(
     if quarantined:
         remediation_parts.append(
             "Inspect each quarantined sidecar (the matching "
-            "`reconcile-sidecar-quarantined` entry in "
+            "`pending-run-quarantined` entry in "
             ".metaensemble/hooks/log.jsonl records why it was moved). Delete "
             "it when it is test residue or unrecoverable; otherwise fix the "
             "cause, move the file back into pending/, and run "
@@ -1467,14 +1585,17 @@ def check_pending_sidecar_hygiene(
         )
     if stale:
         remediation_parts.append(
-            "Run `metaensemble reconcile` from the project root. Stale "
-            "sidecars should have been swept by the hourly session-start "
-            "reconcile; if they keep reappearing, check C2 (hook wiring)."
+            "A Run stays pending until its end is confirmed. Its record is closed "
+            "as `unknown` at the first session start after the horizon (seven days "
+            "by default), keeping the report of its last stop when it had one. If "
+            "you know these are over, run `metaensemble reconcile` from the project "
+            "root to close them now, also as `unknown`. If they keep appearing, "
+            "check C2 (hook wiring)."
         )
     if unreadable:
         remediation_parts.append(
-            "Unparseable sidecars are skipped by every reconcile pass; "
-            "inspect and delete (or repair) them by hand."
+            "Unparseable sidecars cannot be settled by any hook or by "
+            "`metaensemble reconcile`; inspect and delete (or repair) them by hand."
         )
 
     return CheckResult(
@@ -1486,13 +1607,230 @@ def check_pending_sidecar_hygiene(
     )
 
 
+def check_state_outside_projects() -> CheckResult:
+    """C14: state in places that never adopted the framework, and projects
+    adopted by an earlier version that have not been migrated.
+
+    Reads only. Nothing listed is changed or removed.
+    """
+    title = "No project state outside adopted projects"
+    try:
+        from metaensemble.lib.migration import find_nearby_state
+        from metaensemble.lib.project import has_legacy_adoption
+
+        root, _state, adopted = _doctor_project()
+        nearby = find_nearby_state(root, look_inside=adopted or has_legacy_adoption(root))
+    except Exception as exc:
+        return CheckResult(check_id="C14", title=title, status="WARN",
+                           detail=f"Could not look for state folders: {exc}.")
+    if not nearby.strays and not nearby.legacy_projects:
+        detail = "No state folder outside an adopted project, and no project waiting to be migrated."
+        if not nearby.complete:
+            detail += " The search inside this project stopped at its limit."
+        return CheckResult(check_id="C14", title=title, status="OK", detail=detail)
+
+    parts: list[str] = []
+    if nearby.strays:
+        shown = []
+        for stray in nearby.strays[:8]:
+            if stray.runs:
+                held = f"holds {stray.runs} Run(s)"
+            elif stray.has_ledger and stray.runs is None:
+                held = "holds a Ledger that cannot be read"
+            else:
+                held = "holds no Runs"
+            if stray.unrecognized:
+                held += "; carries an adoption record this machine did not make"
+            shown.append(f"{stray.path} ({stray.where}; {held})")
+        more = f"; and {len(nearby.strays) - 8} more" if len(nearby.strays) > 8 else ""
+        parts.append(
+            f"{len(nearby.strays)} state folder(s) in places that never adopted the framework: "
+            + "; ".join(shown) + more
+        )
+    if nearby.legacy_projects:
+        shown_projects = ", ".join(str(path) for path in nearby.legacy_projects[:8])
+        more = f", and {len(nearby.legacy_projects) - 8} more" if len(nearby.legacy_projects) > 8 else ""
+        parts.append(
+            f"{len(nearby.legacy_projects)} other project(s) adopted by an earlier version and not "
+            f"migrated: {shown_projects}{more}"
+        )
+    return CheckResult(
+        check_id="C14",
+        title=title,
+        status="WARN",
+        detail=". ".join(parts) + ".",
+        remediation=(
+            "Nothing listed here is changed automatically.\n"
+            "- A project adopted by an earlier version: run `metaensemble migrate` in it.\n"
+            "- A state folder that holds no Runs is a leftover and can be deleted.\n"
+            "- One that holds Runs: keep it as an archive, or run `metaensemble adopt` there if "
+            "the folder should be a project.\n"
+            "- One with an adoption record this machine did not make: run `metaensemble adopt` "
+            "there if you trust it."
+        ),
+    )
+
+
+def check_launcher_isolation() -> CheckResult:
+    """C15: the launcher runs the installed version wherever the session is."""
+    from metaensemble.lib.topology import runner_isolates_cwd
+
+    title = "Launcher runs the installed version from any folder"
+    isolates = runner_isolates_cwd()
+    if isolates is None:
+        return CheckResult(
+            check_id="C15", title=title, status="SKIP",
+            detail="No launcher at `~/.metaensemble/runtime/bin/me-run` to inspect (see C9).",
+        )
+    if isolates:
+        return CheckResult(
+            check_id="C15", title=title, status="OK",
+            detail="The launcher keeps the session's folder off Python's import path.",
+        )
+    return CheckResult(
+        check_id="C15",
+        title=title,
+        status="WARN",
+        detail=(
+            "The launcher starts Python with `-m`, which looks in the current folder first. A "
+            "session started in a folder that holds a `metaensemble` package runs that copy and "
+            "not the installed version."
+        ),
+        remediation="Run `metaensemble user-setup` again to regenerate the launcher.",
+    )
+
+
+def check_leftover_markers(*, fix: bool = False) -> CheckResult:
+    """C16: dispatch markers written by versions before 0.4.0.
+
+    This version reads none. `--fix` removes the ones that point at a folder
+    that no longer exists or at a project on this version. A marker for a
+    project still on an earlier version is left alone.
+    """
+    title = "No dispatch markers left by earlier versions"
+    try:
+        from metaensemble.lib.migration import read_marker_facts
+
+        facts = read_marker_facts(None)
+    except Exception as exc:
+        return CheckResult(check_id="C16", title=title, status="WARN",
+                           detail=f"Could not inspect dispatch markers: {exc}.")
+    if not facts.total:
+        return CheckResult(check_id="C16", title=title, status="OK",
+                           detail="No dispatch markers from earlier versions.")
+    dead = facts.removable
+    kept = facts.total - len(dead)
+    if fix and dead:
+        removed = 0
+        for path in dead:
+            try:
+                path.unlink()
+                removed += 1
+            except OSError:
+                continue
+        remaining = facts.total - removed
+        return CheckResult(
+            check_id="C16",
+            title=title,
+            status="OK" if not remaining else "WARN",
+            detail=(
+                f"Removed {removed} dispatch marker(s) that no longer meant anything."
+                + (f" {remaining} remain: they point at a project still on an earlier version." if remaining else "")
+            ),
+            fixed=not remaining,
+        )
+    detail = (
+        f"{facts.total} dispatch marker(s) left by earlier versions under "
+        "`~/.metaensemble/state/active-dispatches/`. This version reads none. "
+        f"{len(dead)} point at a folder that no longer exists or at a project on this version"
+    )
+    detail += f"; {kept} point at a project still on an earlier version and are left alone." if kept else "."
+    return CheckResult(
+        check_id="C16",
+        title=title,
+        status="WARN",
+        detail=detail,
+        remediation=(
+            "Run `metaensemble doctor --fix` to remove the ones that no longer mean anything."
+            if dead else "Migrate the projects they point at; `metaensemble migrate` removes them."
+        ),
+    )
+
+
+def _latest_runtime_version(db_path: Path) -> str | None:
+    import sqlite3
+
+    if not db_path.is_file():
+        return None
+    uri = f"{db_path.resolve(strict=False).as_uri()}?mode=ro"
+    try:
+        conn = sqlite3.connect(uri, uri=True)
+        try:
+            columns = {row[1] for row in conn.execute("PRAGMA table_info(runs)").fetchall()}
+            if "runtime_version" not in columns:
+                return None
+            row = conn.execute(
+                "SELECT runtime_version FROM runs WHERE runtime_version IS NOT NULL "
+                "ORDER BY ended_ts DESC LIMIT 1"
+            ).fetchone()
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return None
+    return str(row[0]) if row and row[0] else None
+
+
+def check_runtime_version() -> CheckResult:
+    """C17: the runtime version the recorded Runs came from, against the
+    versions this release was tested on.
+
+    Read from the Ledger: each Run records the runtime version that produced
+    it. A version this release was not tested on is not a failure. Where the
+    runtime does not send what the hooks read, a Run is recorded as `unknown`.
+    """
+    from metaensemble.lib.compat import RUNTIME_NAME, TESTED_RUNTIME_VERSIONS, same_release_line
+
+    title = "Runtime version against the versions this release was tested on"
+    tested = ", ".join(TESTED_RUNTIME_VERSIONS)
+    seen = _latest_runtime_version(_doctor_project()[1] / "department.db")
+    if seen is None:
+        return CheckResult(
+            check_id="C17", title=title, status="OK",
+            detail=f"Tested on {RUNTIME_NAME} {tested}. No Run recorded here says which version this machine runs.",
+        )
+    if seen in TESTED_RUNTIME_VERSIONS:
+        return CheckResult(
+            check_id="C17", title=title, status="OK",
+            detail=f"Tested on {RUNTIME_NAME} {tested}, which produced the most recent Run here.",
+        )
+    untested = (
+        f"Tested on {RUNTIME_NAME} {tested}. The most recent Run here came from {seen}, which was not "
+        "tested. Where the runtime does not send what the hooks read, a Run is recorded as `unknown` "
+        "and nothing is guessed."
+    )
+    if same_release_line(seen):
+        return CheckResult(check_id="C17", title=title, status="OK", detail=untested)
+    return CheckResult(
+        check_id="C17",
+        title=title,
+        status="WARN",
+        detail=untested + " It is also a different release line from the tested one.",
+        remediation=(
+            "Dispatch once and read the Run with `metaensemble ledger recent`. An outcome of "
+            "`unknown` on a Run that finished means this version does not read that runtime's events."
+        ),
+    )
+
+
 def run_doctor(*, fix: bool = False) -> DoctorReport:
     """Run every check; optionally apply safe fixes.
 
     C1 and C6 are SKIPs (deprecated, kept for ID stability).
     C9 covers runtime vendoring health.
     C12 covers install-topology (non-editable, non-load-bearing on dev source).
-    C13 covers pending-sidecar hygiene (quarantined + stale sidecars).
+    C13 covers pending-sidecar hygiene (quarantined + long-pending sidecars).
+    C14 lists state outside adopted projects and projects awaiting migration.
+    C15 covers the launcher, C16 leftover dispatch markers, C17 the runtime version.
     """
     return DoctorReport(results=[
         check_pth_files(fix=fix),
@@ -1508,6 +1846,10 @@ def run_doctor(*, fix: bool = False) -> DoctorReport:
         check_catalog_hygiene(),
         check_install_topology(),
         check_pending_sidecar_hygiene(),
+        check_state_outside_projects(),
+        check_launcher_isolation(),
+        check_leftover_markers(fix=fix),
+        check_runtime_version(),
     ])
 
 
@@ -1546,6 +1888,8 @@ def render_report(report: DoctorReport) -> str:
         setup_steps.append("Run `metaensemble user-setup --layout=namespaced` (or `--layout=top-level`) to register the lifecycle hooks.")
     if c4 and c4.status == "WARN" and "does not exist" in c4.detail:
         setup_steps.append("Run `metaensemble adopt` from your project root (or `metaensemble init` if you only want project state).")
+    if c4 and c4.status == "WARN" and "adopted by an earlier version" in c4.detail:
+        setup_steps.append("Run `metaensemble migrate` from your project root (`--dry-run` first shows what it does).")
 
     if n_fail:
         lines.append(

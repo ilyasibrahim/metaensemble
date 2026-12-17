@@ -15,11 +15,16 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent))
 from metaensemble.hooks._common import (  # noqa: E402
     current_window_id,
     db_path,
-    jsonl_path,
     migration_sql,
 )
 from metaensemble.lib.config import effective_capacity_tokens, load_budget_config  # noqa: E402
-from metaensemble.lib.ledger import Ledger  # noqa: E402
+from metaensemble.lib.continuity import (  # noqa: E402
+    FLOOR_MARK,
+    outcome_mix,
+    pending_line,
+    token_caveat,
+)
+from metaensemble.lib.ledger import FLOOR, Ledger, tokens_are  # noqa: E402
 from metaensemble.lib.native_state import (  # noqa: E402
     SevenDayLine,
     WindowReport,
@@ -81,7 +86,7 @@ def _format_standup_seven_day(seven_line: SevenDayLine, seven_d_window) -> str |
 
 
 def render() -> str:
-    ledger = Ledger(db_path=db_path(), jsonl_path=jsonl_path())
+    ledger = Ledger(db_path=db_path())
     ledger.initialize(migration_sql())
 
     config = load_budget_config()
@@ -103,13 +108,17 @@ def render() -> str:
     since_24h = datetime.now(timezone.utc) - timedelta(hours=24)
     since_7d = datetime.now(timezone.utc) - timedelta(days=7)
     recent_24h = ledger.get_recent_runs(limit=500, since=since_24h)
+    decisions_24h = ledger.get_recent_decisions(limit=500, since=since_24h)
     active = ledger.get_active_executors(since=since_7d, limit=200)
 
     # Top burners over the last 24h (Ledger-only — these are dispatched
     # Executors, not the main agent).
     by_executor: Counter[str] = Counter()
+    at_a_floor: set[str] = set()  # Executors with a Run whose figure is a floor
     for r in recent_24h:
         by_executor[r.executor_id] += r.tokens_in + r.tokens_out
+        if tokens_are(r.tokens_source) == FLOOR:
+            at_a_floor.add(r.executor_id)
     top_burners = by_executor.most_common(5)
 
     alias_by_id: dict[str, str] = {}
@@ -119,6 +128,7 @@ def render() -> str:
             alias_by_id[executor_id] = executor.alias
 
     ledger.close()
+    still_pending = pending_line(db_path().parent)
 
     lines = [
         "## Standup",
@@ -144,9 +154,11 @@ def render() -> str:
         f"cache_create: {runtime_burn.cache_creation_tokens:,} · "
         f"messages: {runtime_burn.message_count}"
     )
+    caveat = token_caveat(ledger_burn.floor_runs, ledger_burn.estimated_runs)
     lines.append(
         f"  - MetaEnsemble-tracked (Ledger): {ledger_used:,} tokens "
         f"across {ledger_burn.total_runs} dispatched Run(s)"
+        + (f" ({caveat})" if caveat else "")
     )
     if runtime_used > 0 and ledger_used < runtime_used * 0.2:
         lines.append(
@@ -155,13 +167,30 @@ def render() -> str:
         )
     lines.append("")
     lines.append("### Last 24 hours")
-    lines.append(f"- Runs completed: {len(recent_24h)}")
+    lines.append(f"- Runs recorded: {len(recent_24h)}")
+    if recent_24h:
+        lines.append(f"  - By outcome: {outcome_mix(recent_24h)}")
+    if still_pending:
+        lines.append(f"- Pending: {still_pending}")
+    if decisions_24h:
+        over = sum(1 for d in decisions_24h if d.overrode_gate)
+        lines.append(
+            f"- Decisions recorded: {len(decisions_24h)}"
+            + (f" ({over} let through what a gate had held or flagged)" if over else "")
+            + "; `ledger decisions` lists them"
+        )
     lines.append(f"- Distinct Executors active: {len({r.executor_id for r in recent_24h})}")
     if top_burners:
-        lines.append("- Top token consumers (dispatched Executors only):")
+        marked = any(executor_id in at_a_floor for executor_id, _ in top_burners)
+        lines.append(
+            "- Top token consumers (dispatched Executors only"
+            + (f"; `{FLOOR_MARK}` at least this much, a Run was counted at a floor" if marked else "")
+            + "):"
+        )
         for executor_id, tokens in top_burners:
             alias = alias_by_id.get(executor_id, executor_id[:12] + "...")
-            lines.append(f"  - `{alias}` — {tokens:,} tokens")
+            mark = f"{FLOOR_MARK} " if executor_id in at_a_floor else ""
+            lines.append(f"  - `{alias}` — {mark}{tokens:,} tokens")
     lines.append("")
     lines.append("### Last 7 days")
     lines.append(f"- Active Executors: {len(active)}")

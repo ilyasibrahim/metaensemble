@@ -18,16 +18,16 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent))
 
 from metaensemble.hooks._common import (  # noqa: E402
+    activate,
     current_window_id,
-    db_path,
+    deactivate,
     emit,
-    jsonl_path,
     log_error,
     migration_sql,
     read_input,
-    state_dir,
 )
 from metaensemble.lib.config import effective_capacity_tokens, load_budget_config  # noqa: E402
+from metaensemble.lib.continuity import token_caveat_line  # noqa: E402
 from metaensemble.lib.ledger import Ledger  # noqa: E402
 from metaensemble.lib.native_state import (  # noqa: E402
     SevenDayLine,
@@ -38,7 +38,8 @@ from metaensemble.lib.native_state import (  # noqa: E402
     resolve_seven_day,
     resolve_window_report,
 )
-from metaensemble.lib.reconcile import reconcile_stale_pending  # noqa: E402
+from metaensemble.lib.project import legacy_project_notice  # noqa: E402
+from metaensemble.lib.lifecycle import settle_stale  # noqa: E402
 from metaensemble.lib.runtime_state import (  # noqa: E402
     get_session_burn,
     get_window_burn as get_runtime_burn,
@@ -104,15 +105,25 @@ def _format_seven_day_line(seven_line: SevenDayLine, seven_d_window) -> str | No
 def _format_summary(
     *,
     window_id: str,
-    recent_runs: int,
-    active_executors: int,
+    recent_runs: int | None,
+    active_executors: int | None,
     reconciled_count: int,
     report: WindowReport,
     seven_line: SevenDayLine,
     native,                       # NativeRateLimits | None
     session_main_tokens: int,
     session_me_tokens: int,
+    notice: str | None = None,
+    unresolved_count: int = 0,
+    oldest_unresolved: timedelta | None = None,
+    token_note: str | None = None,  # the reported figure holds floors or estimates
 ) -> str:
+    """Render the session-start block.
+
+    `recent_runs` and `active_executors` are None outside an adopted project:
+    the plan-usage lines are user-level telemetry and are shown everywhere,
+    while the project lines need a Ledger and are left out.
+    """
     five_h = native.five_hour if native is not None else None
     seven_d = native.seven_day if native is not None else None
 
@@ -129,35 +140,92 @@ def _format_summary(
         f"- This session so far: {session_total:,} tokens "
         f"(main agent: {session_main_tokens:,}, MetaEnsemble: {session_me_tokens:,})"
     )
-    lines.append(f"- Runs in last 24h: {recent_runs}")
-    lines.append(f"- Active Executors (last 7 days): {active_executors}")
+    if recent_runs is not None:
+        lines.append(f"- Runs in last 24h: {recent_runs}")
+    if active_executors is not None:
+        lines.append(f"- Active Executors (last 7 days): {active_executors}")
     if report.note:
         lines.append(f"- Note: {report.note}")
+    if token_note:
+        lines.append(f"- {token_note}")
+    if notice:
+        lines.append(f"- {notice}")
     if reconciled_count:
         lines.append(
-            f"- Reconciled {reconciled_count} stale pending Run(s) from prior sessions"
+            f"- Closed {reconciled_count} Run record(s) left by earlier sessions as `unknown`: "
+            "nothing showed how they ended within the retention horizon"
+        )
+    if unresolved_count:
+        age = f", oldest {format_age(oldest_unresolved.total_seconds())}" if oldest_unresolved else ""
+        lines.append(
+            f"- Unresolved Runs from earlier sessions: {unresolved_count}{age} "
+            "(not confirmed to have ended; if you know they are over, "
+            "`metaensemble reconcile` closes their records as `unknown`)"
         )
     return "\n".join(lines) + "\n"
+
+
+def _telemetry_only(payload: dict, session_id: str) -> str:
+    """The session-start block for a folder that has not adopted the framework.
+
+    Plan usage is user-level telemetry. Nothing here opens, creates or reads a
+    project Ledger.
+    """
+    window_id = current_window_id()
+    runtime_burn = get_runtime_burn(window_id=window_id)
+    used = runtime_burn.input_tokens + runtime_burn.output_tokens
+    config = load_budget_config()
+    capacity = effective_capacity_tokens(config)
+    native = load_native_rate_limits()
+    session_burn = get_session_burn(session_id, window_id=window_id) if session_id else None
+    session_main = (
+        session_burn.input_tokens + session_burn.output_tokens if session_burn else 0
+    )
+    return _format_summary(
+        window_id=window_id,
+        recent_runs=None,
+        active_executors=None,
+        reconciled_count=0,
+        report=resolve_window_report(used, capacity, native),
+        seven_line=resolve_seven_day(native),
+        native=native,
+        session_main_tokens=session_main,
+        session_me_tokens=0,
+        notice=legacy_project_notice(payload),
+    )
 
 
 def run() -> int:
     payload = read_input() or {}
     session_id = payload.get("session_id") or ""
+    ctx = activate(payload)
 
     try:
-        ledger = Ledger(db_path=db_path(), jsonl_path=jsonl_path())
+        if ctx is None:
+            # Not an adopted project: show plan usage, write nothing.
+            emit({"continue": True, "systemMessage": _telemetry_only(payload, session_id)})
+            return 0
+
+        ledger = Ledger(db_path=ctx.db_path)
         # Idempotent: if the migration already ran, this is a no-op.
         ledger.initialize(migration_sql())
 
-        # Reconcile sidecars older than 1 hour. Catches the `kill -9` and
-        # budget-exhaustion cases where the previous session's PostToolUse
-        # never fired. Cheap (O(N) over pending/) and safe (idempotent),
-        # so it runs on every session start.
-        reconciled = reconcile_stale_pending(
-            ledger,
-            state_dir(),
-            max_age=timedelta(hours=1),
-        )
+        # Look at what earlier sessions left pending. Another session starting
+        # shows nothing about their Runs, whether or not they were seen to
+        # stop, so they stay pending. Only a record past the retention horizon
+        # is closed here, as `unknown`: age is not evidence that a Run ended.
+        reconciled, unresolved = settle_stale(ctx.state_dir, current_session=session_id)
+        oldest = None
+        now = datetime.now(timezone.utc)
+        for item in unresolved:
+            try:
+                started = datetime.fromisoformat(item.started_ts)
+                if started.tzinfo is None:
+                    started = started.replace(tzinfo=timezone.utc)
+            except (TypeError, ValueError):
+                continue
+            if oldest is None or now - started > oldest:
+                oldest = now - started
 
         window_id = current_window_id()
         ledger_burn = ledger.get_window_burn(window_id)
@@ -166,7 +234,7 @@ def run() -> int:
         runtime_used = runtime_burn.input_tokens + runtime_burn.output_tokens
         used = max(runtime_used, ledger_used)
 
-        config = load_budget_config()
+        config = load_budget_config(project_path=ctx.root / ".metaensemble" / "budgets.yaml")
         capacity = effective_capacity_tokens(config)
         native = load_native_rate_limits()
         report = resolve_window_report(used, capacity, native)
@@ -187,6 +255,19 @@ def run() -> int:
         since_7d = datetime.now(timezone.utc) - timedelta(days=7)
         recent = ledger.get_recent_runs(limit=200, since=since_24h)
         active = ledger.get_active_executors(since=since_7d, limit=200)
+        # A session that is resumed has Runs of its own already. A Run names
+        # the session that dispatched it.
+        session_me = sum(
+            r.tokens_in + r.tokens_out for r in recent
+            if session_id and r.session_id == session_id and r.window_id == window_id
+        )
+        # A figure from the Ledger can hold floors and estimates. The block
+        # shows one when this session has a share, and when the project's
+        # figure is the Ledger's because that is the larger one.
+        token_note = (
+            token_caveat_line(ledger_burn.floor_runs, ledger_burn.estimated_runs)
+            if session_me > 0 or (ledger_used > 0 and ledger_used >= runtime_used) else None
+        )
 
         summary = _format_summary(
             window_id=window_id,
@@ -197,7 +278,10 @@ def run() -> int:
             seven_line=seven_line,
             native=native,
             session_main_tokens=session_main,
-            session_me_tokens=0,  # Fresh session: no MetaEnsemble runs yet.
+            session_me_tokens=session_me,
+            unresolved_count=len(unresolved),
+            oldest_unresolved=oldest,
+            token_note=token_note,
         )
         emit({"continue": True, "systemMessage": summary})
         ledger.close()
@@ -206,6 +290,8 @@ def run() -> int:
         log_error("session-start-failed", str(exc))
         emit({"continue": True, "systemMessage": f"{SUMMARY_HEADER}\n(state unavailable)\n"})
         return 0
+    finally:
+        deactivate()
 
 
 if __name__ == "__main__":

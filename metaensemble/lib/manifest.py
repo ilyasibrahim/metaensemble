@@ -136,6 +136,7 @@ def scaffold_manifest(task: str, *, project: Path | str | None = None) -> str:
         f"constraints:\n"
         f"  model_tier: TODO  # opus | sonnet | haiku\n"
         f"  window_budget: 0  # TODO: positive integer token budget\n"
+        f"  irreversible: false  # true if the Task cannot be undone from inside the project\n"
         f"acceptance:\n"
         f"  - TODO: one acceptance criterion per line\n"
     )
