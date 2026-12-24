@@ -7,7 +7,7 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ---
 
-## [0.4.0] — 2026-12-17
+## [0.4.0] — 2026-12-24
 
 Makes the framework fit to adopt. It now acts only where you adopted it,
 and its record says only what was observed. The cost gate's options take
