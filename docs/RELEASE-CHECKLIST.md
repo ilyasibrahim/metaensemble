@@ -44,8 +44,17 @@ strangers install is the artifact we meant to ship."
    ```bash
    python -m ruff check metaensemble evals scripts
    python -m bandit -q -r metaensemble -x metaensemble/tests
-   python -m pip_audit
+   python -m pip list --format=freeze --exclude-editable \
+     --exclude pip --exclude setuptools --exclude wheel \
+     > /tmp/metaensemble-installed.txt
+   python -m pip install pip-audit
+   python -m pip_audit --requirement /tmp/metaensemble-installed.txt --no-deps --disable-pip
    ```
+
+   The advisory check judges the packages that installing the project
+   brought in. Write the list before `pip-audit` is installed: the audit
+   tool's own dependencies and the packaging tools that came with Python
+   (pip, setuptools, wheel) are not this project's.
 
 5. Exercise installer lifecycle end to end in environments that resemble
    first-time users:
@@ -134,8 +143,9 @@ strangers install is the artifact we meant to ship."
 
 The GitHub Actions matrix runs Python 3.10, 3.11, 3.12, and 3.13. It
 also builds the wheel, installs it in a clean venv, verifies the console
-entry point, runs replay from the installed artifact, runs `pip-audit`,
-and prints the wheel SHA256 digest.
+entry point, runs replay from the installed artifact, runs `pip-audit`
+on the packages the install brought in, and prints the wheel SHA256
+digest.
 
 ## Claim Discipline
 

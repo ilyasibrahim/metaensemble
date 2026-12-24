@@ -43,9 +43,16 @@ jobs:
         run: pytest metaensemble/tests/test_wheel_smoke.py -v
 
       - name: Run dependency advisory audit
+        # Judges the packages that installing this project brought in. The
+        # list is written before the audit tool is installed, so the tool's
+        # own dependencies are not taken for this project's, and it leaves
+        # out the packaging tools that came with the runner's Python.
         run: |
-          pip install pip-audit
-          pip-audit
+          python -m pip list --format=freeze --exclude-editable \
+            --exclude pip --exclude setuptools --exclude wheel \
+            > "$RUNNER_TEMP/installed.txt"
+          python -m pip install pip-audit
+          pip-audit --requirement "$RUNNER_TEMP/installed.txt" --no-deps --disable-pip
 
       - name: Publish local wheel digest
         run: |
